@@ -15,10 +15,19 @@ pub const WA_SAMPLE_RATE: u32 = 16_000;
 pub const WA_FRAME_SAMPLES: usize = 960;
 /// Opus permits at most 120 ms in one packet; the decoder emits 16 kHz PCM.
 pub const WA_DECODE_MAX_SAMPLES: usize = 1_920;
+/// Standard Opus defaults for WhatsApp calls: 32 kbit/s at complexity 8 is a conservative step up
+/// from the earlier 24 kbit/s at complexity 5, spending a little more CPU for clearer speech
+/// without leaving the bitrate range WhatsApp's Opus peers expect.
 #[cfg(feature = "voip-libopus")]
-const WA_BITRATE: i32 = 24_000;
+const WA_STANDARD_BITRATE: i32 = 32_000;
 #[cfg(feature = "voip-libopus")]
-const WA_COMPLEXITY: i32 = 5;
+const WA_STANDARD_COMPLEXITY: i32 = 8;
+/// MLOW's CELT escape keeps its original settings: it has a different interoperability contract
+/// with WhatsApp's MLOW peers, so it is not tuned alongside the standard encoder.
+#[cfg(feature = "voip-libopus")]
+const WA_MLOW_ESCAPE_BITRATE: i32 = 24_000;
+#[cfg(feature = "voip-libopus")]
+const WA_MLOW_ESCAPE_COMPLEXITY: i32 = 5;
 #[cfg(feature = "voip-libopus")]
 const OPUS_MAX_PACKET_BYTES: usize = 1_275;
 
@@ -71,7 +80,7 @@ impl WaOpusEncoder {
     pub fn new() -> Result<Self> {
         let mut enc = Encoder::new(WA_SAMPLE_RATE, Channels::Mono, Application::Voip)
             .map_err(OpusAudioError::EncoderInit)?;
-        Self::finish_init(&mut enc)?;
+        Self::finish_init(&mut enc, WA_STANDARD_BITRATE, WA_STANDARD_COMPLEXITY)?;
         Ok(Self {
             enc,
             frame_samples: WA_FRAME_SAMPLES,
@@ -83,7 +92,7 @@ impl WaOpusEncoder {
     pub fn new_mlow_escape() -> Result<Self> {
         let mut enc = Encoder::new(WA_SAMPLE_RATE, Channels::Mono, Application::LowDelay)
             .map_err(OpusAudioError::MlowEncoderInit)?;
-        Self::finish_init(&mut enc)?;
+        Self::finish_init(&mut enc, WA_MLOW_ESCAPE_BITRATE, WA_MLOW_ESCAPE_COMPLEXITY)?;
         enc.set_max_bandwidth(Bandwidth::Wideband)
             .map_err(OpusAudioError::MaxBandwidth)?;
         enc.set_bandwidth(Bandwidth::Wideband)
@@ -95,10 +104,10 @@ impl WaOpusEncoder {
         })
     }
 
-    fn finish_init(enc: &mut Encoder) -> Result<()> {
-        enc.set_bitrate(Bitrate::Bits(WA_BITRATE))
+    fn finish_init(enc: &mut Encoder, bitrate: i32, complexity: i32) -> Result<()> {
+        enc.set_bitrate(Bitrate::Bits(bitrate))
             .map_err(OpusAudioError::Bitrate)?;
-        enc.set_complexity(WA_COMPLEXITY)
+        enc.set_complexity(complexity)
             .map_err(OpusAudioError::Complexity)?;
         enc.set_dtx(true).map_err(OpusAudioError::Dtx)?;
         Ok(())
@@ -145,15 +154,28 @@ impl WaOpusDecoder {
 
     /// Decode one Opus frame to mono 16-bit PCM. The returned view is valid until the next decode.
     pub fn decode(&mut self, opus: &[u8]) -> Result<&[i16]> {
-        Self::decode_packet(&mut self.dec, &mut self.pcm_scratch, opus)
+        Self::decode_packet(
+            &mut self.dec,
+            &mut self.pcm_scratch,
+            opus,
+            WA_DECODE_MAX_SAMPLES,
+        )
+    }
+
+    /// Ask libopus for one concealed frame from the decoder's own state. An empty input makes
+    /// `opus_decode` run packet-loss concealment. The returned view is valid until the next decode
+    /// or conceal.
+    pub fn conceal(&mut self) -> Result<&[i16]> {
+        Self::decode_packet(&mut self.dec, &mut self.pcm_scratch, &[], WA_FRAME_SAMPLES)
     }
 
     fn decode_packet<'a>(
         dec: &mut Decoder,
         pcm_scratch: &'a mut Vec<i16>,
         opus: &[u8],
+        scratch_samples: usize,
     ) -> Result<&'a [i16]> {
-        pcm_scratch.resize(WA_DECODE_MAX_SAMPLES, 0);
+        pcm_scratch.resize(scratch_samples, 0);
         let n = dec
             .decode(opus, pcm_scratch, false)
             .map_err(OpusAudioError::Decode)?;
@@ -167,7 +189,12 @@ impl WaOpusDecoder {
         self.packet_scratch.extend_from_slice(opus);
         depacketize_opus_from_mlow(&mut self.packet_scratch)
             .map_err(OpusAudioError::Depacketize)?;
-        Self::decode_packet(&mut self.dec, &mut self.pcm_scratch, &self.packet_scratch)
+        Self::decode_packet(
+            &mut self.dec,
+            &mut self.pcm_scratch,
+            &self.packet_scratch,
+            WA_DECODE_MAX_SAMPLES,
+        )
     }
 }
 
@@ -241,11 +268,22 @@ impl wacore::voip::ForeignAudioCodec for LibopusAudioCodec {
     }
 
     fn conceal(&mut self, samples: usize, out: &mut Vec<i16>) {
-        // Opus packet-loss concealment needs the decoder's own state, and asking libopus for it
-        // costs an extra call per lost frame. Silence is the honest fallback here: the engine
-        // already counts the concealment, so a stream that is mostly concealed is visible as such
-        // rather than smoothed into something that sounds almost fine.
-        out.resize(out.len() + samples, 0);
+        // libopus conceals into one 60 ms frame from its own decoder state, so a longer request
+        // loops and a partial frame is truncated. On a decoder error (or a frame that makes no
+        // progress), pad whatever is still missing with silence.
+        let start = out.len();
+        while out.len() - start < samples {
+            let Ok(frame) = self.decoder.conceal() else {
+                out.resize(start + samples, 0);
+                return;
+            };
+            if frame.is_empty() {
+                out.resize(start + samples, 0);
+                return;
+            }
+            let remaining = samples - (out.len() - start);
+            out.extend_from_slice(&frame[..frame.len().min(remaining)]);
+        }
     }
 
     fn encode(&mut self, pcm: &[i16], out: &mut Vec<u8>) -> Result<(), ForeignCodecError> {
@@ -316,6 +354,19 @@ mod tests {
     }
 
     #[test]
+    fn decoder_conceal_returns_a_frame_after_decode() {
+        let mut enc = WaOpusEncoder::new().unwrap();
+        let mut dec = WaOpusDecoder::new().unwrap();
+        let encoded = enc.encode(&sine_frame()).unwrap();
+        assert_eq!(dec.decode(&encoded).unwrap().len(), WA_FRAME_SAMPLES);
+
+        let concealed = dec.conceal().unwrap();
+
+        assert_eq!(concealed.len(), WA_FRAME_SAMPLES);
+        assert!(concealed.iter().any(|&sample| sample != 0));
+    }
+
+    #[test]
     fn decoder_reuses_pcm_scratch() {
         let mut enc = WaOpusEncoder::new().unwrap();
         let mut dec = WaOpusDecoder::new().unwrap();
@@ -363,5 +414,94 @@ mod tests {
         let silence = vec![0i16; WA_FRAME_SAMPLES];
 
         assert_eq!(enc.encode(&silence).unwrap(), [0x90]);
+    }
+
+    #[test]
+    fn standard_encoder_uses_call_quality_settings() {
+        let mut enc = WaOpusEncoder::new().unwrap();
+
+        assert_eq!(enc.enc.get_bitrate().unwrap(), Bitrate::Bits(32_000));
+        assert_eq!(enc.enc.get_complexity().unwrap(), 8);
+        assert!(enc.enc.get_dtx().unwrap());
+    }
+
+    #[test]
+    fn mlow_escape_encoder_keeps_its_mlow_settings() {
+        let mut enc = WaOpusEncoder::new_mlow_escape().unwrap();
+
+        assert_eq!(enc.enc.get_bitrate().unwrap(), Bitrate::Bits(24_000));
+        assert_eq!(enc.enc.get_complexity().unwrap(), 5);
+        assert!(enc.enc.get_dtx().unwrap());
+    }
+
+    fn decoded_codec() -> LibopusAudioCodec {
+        use wacore::voip::ForeignAudioCodec as _;
+
+        let mut enc = WaOpusEncoder::new().unwrap();
+        let encoded = enc.encode(&sine_frame()).unwrap();
+        let mut codec = LibopusAudioCodec::new().unwrap();
+        let mut out = Vec::new();
+        codec.decode(&encoded, &mut out).unwrap();
+        assert_eq!(out.len(), WA_FRAME_SAMPLES);
+        codec
+    }
+
+    #[test]
+    fn concealment_after_decoded_frame_is_not_silence() {
+        use wacore::voip::ForeignAudioCodec as _;
+
+        let mut codec = decoded_codec();
+        let mut out = Vec::new();
+        codec.conceal(WA_FRAME_SAMPLES, &mut out);
+
+        assert_eq!(out.len(), WA_FRAME_SAMPLES);
+        assert!(
+            out.iter().any(|&sample| sample != 0),
+            "libopus PLC should extrapolate the decoded frame instead of filling zeros"
+        );
+    }
+
+    #[test]
+    fn concealment_fills_whole_frames_and_truncates_the_last() {
+        use wacore::voip::ForeignAudioCodec as _;
+
+        let mut codec = decoded_codec();
+        let mut out = vec![7i16; 3];
+        codec.conceal(1_500, &mut out);
+
+        assert_eq!(out.len(), 1_503);
+        assert_eq!(&out[..3], &[7, 7, 7]);
+        assert!(out[3..].iter().any(|&sample| sample != 0));
+    }
+
+    #[test]
+    fn repeated_concealment_keeps_exact_length_each_time() {
+        use wacore::voip::ForeignAudioCodec as _;
+
+        let mut codec = decoded_codec();
+        let mut out = Vec::new();
+        for call in 0..4 {
+            let before = out.len();
+            codec.conceal(WA_FRAME_SAMPLES, &mut out);
+            assert_eq!(out.len() - before, WA_FRAME_SAMPLES);
+            if call < 2 {
+                assert!(
+                    out[before..].iter().any(|&sample| sample != 0),
+                    "early concealed frames should still carry extrapolated audio"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concealment_without_decoded_frame_pads_exact_length() {
+        use wacore::voip::ForeignAudioCodec as _;
+
+        let mut codec = LibopusAudioCodec::new().unwrap();
+        let mut out = Vec::new();
+        codec.conceal(WA_FRAME_SAMPLES, &mut out);
+
+        assert_eq!(out.len(), WA_FRAME_SAMPLES);
+        assert!(out.iter().all(|&sample| sample == 0));
     }
 }
