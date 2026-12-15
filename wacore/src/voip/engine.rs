@@ -177,6 +177,9 @@ const MLOW_DTX_CNG: [u8; 1] = [0x90];
 /// dropped (either encoder requires it), never sent. Both halves of the swappable pair share the
 /// cadence, which is what lets a call switch between them without re-signalling.
 const MIC_FRAME_SAMPLES: usize = 960;
+/// The most missing audio frames a single forward sequence gap conceals or recovers. A larger gap
+/// is treated as a fresh stream or a long pause instead of filling the playout buffer with silence.
+const MAX_AUDIO_GAP_FRAMES: usize = 8;
 #[cfg(feature = "voip-mlow")]
 const MLOW_ENCODED_CAPACITY: usize = 513;
 const MAX_INVALID_AUDIO_WARNINGS: u8 = 3;
@@ -769,6 +772,35 @@ struct PcmAudioState {
     /// Latency ceiling in force, tracked rather than recomputed so it can lag a shrinking packet
     /// until the backlog drains; see [`effective_playout_cap`].
     playout_cap: usize,
+    /// The stream and sequence of the newest direct audio packet, for finding a forward gap.
+    last_sequence: Option<(u32, u16)>,
+}
+
+impl PcmAudioState {
+    /// Records an authenticated incoming packet and returns how many frames before it are missing.
+    /// A duplicate, a late packet or a gap too large to conceal returns zero without moving the
+    /// sequence base backward.
+    fn observe_sequence(&mut self, ssrc: u32, sequence: u16) -> usize {
+        let missing = match self.last_sequence {
+            Some((last_ssrc, last_seq)) if last_ssrc == ssrc => {
+                let advance = sequence.wrapping_sub(last_seq) as i32;
+                if advance <= 0 {
+                    return 0;
+                }
+                self.last_sequence = Some((ssrc, sequence));
+                (advance as usize).saturating_sub(1)
+            }
+            _ => {
+                self.last_sequence = Some((ssrc, sequence));
+                0
+            }
+        };
+        if missing > MAX_AUDIO_GAP_FRAMES {
+            0
+        } else {
+            missing
+        }
+    }
 }
 
 /// The video half of the media plane. No jitter buffer or playout tick: an AU is handed to the
@@ -1204,6 +1236,36 @@ struct GroupEngineState {
     /// marker, so nothing about the packet says so -- only the accumulated evidence does, and it
     /// has to be remembered or every packet after the verdict would be classified MLOW again.
     foreign_participants: HashSet<String>,
+    /// The newest sequence number seen from each standard-Opus participant, for sequence-gap FEC
+    /// recovery and concealment, alongside the direct path's single-stream tracker.
+    foreign_sequences: HashMap<String, (u32, u16)>,
+}
+
+impl GroupEngineState {
+    /// Records an Opus participant's packet and returns how many frames before it are missing.
+    fn observe_foreign_sequence(&mut self, participant: &str, ssrc: u32, sequence: u16) -> usize {
+        let missing = match self.foreign_sequences.get(participant).copied() {
+            Some((last_ssrc, last_seq)) if last_ssrc == ssrc => {
+                let advance = sequence.wrapping_sub(last_seq) as i32;
+                if advance <= 0 {
+                    return 0;
+                }
+                self.foreign_sequences
+                    .insert(participant.to_owned(), (ssrc, sequence));
+                (advance as usize).saturating_sub(1)
+            }
+            _ => {
+                self.foreign_sequences
+                    .insert(participant.to_owned(), (ssrc, sequence));
+                0
+            }
+        };
+        if missing > MAX_AUDIO_GAP_FRAMES {
+            0
+        } else {
+            missing
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1408,6 +1470,7 @@ impl CallEngine {
                     priming_ticks: 0,
                     packet_samps: OPUS_FRAME_SAMPS_60MS,
                     playout_cap: playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
+                    last_sequence: None,
                 }),
                 playout_deadline: NEVER,
             })
@@ -1628,6 +1691,7 @@ impl CallEngine {
             foreign_decoders: HashMap::new(),
             codec_probes: HashMap::new(),
             foreign_participants: HashSet::new(),
+            foreign_sequences: HashMap::new(),
         };
         group.mixer.retain(group.registry.active_participant_ids());
         self.group = Some(group);
@@ -1758,6 +1822,7 @@ impl CallEngine {
                 group.foreign_decoders.remove(&participant);
                 group.codec_probes.remove(&participant);
                 group.foreign_participants.remove(&participant);
+                group.foreign_sequences.remove(&participant);
                 // The reception stats too, and this one is not merely stale but actively harmful.
                 // A group SSRC is derived from the device identity, not the PID, so the replacement
                 // session keeps it and its sequence numbers can restart BELOW the retired session's
@@ -3864,6 +3929,16 @@ impl CallEngine {
             Some(SframeIn::AuthFailed | SframeIn::Plaintext) | None => payload,
         };
         let codec = m.active_format.inbound_codec(header.payload_type, &encoded);
+        // Count missing frames before this packet so in-band FEC can recover the frame right
+        // before it or PLC can conceal the gap, instead of shortening the stream.
+        let inbound_gap = if m.audio.io == AudioIo::Pcm {
+            let gap = m.pcm.as_mut().map_or(0, |pcm| {
+                pcm.observe_sequence(header.ssrc, header.sequence_number)
+            });
+            if unauthenticated { 0 } else { gap }
+        } else {
+            0
+        };
         // Asked HERE, before the Opus branch returns. That branch decodes inbound audio perfectly
         // well without the call-wide format ever moving, which leaves `on_mic` encoding MLOW at a
         // peer that speaks native Opus: inbound fine, outbound silent, and no counter describing it
@@ -3910,6 +3985,31 @@ impl CallEngine {
                     .and_then(|shape| shape.total_samples(m.active_format.rtp_clock_rate))
                     .unwrap_or(m.active_format.samples_per_frame)
                     as usize;
+                // The frame duration of the packets around this gap is the one the decoder last
+                // produced; before the first one it is the negotiated cadence.
+                let missing_samples = m
+                    .pcm
+                    .as_ref()
+                    .map_or(samples, |pcm| pcm.packet_samps.max(1));
+                if inbound_gap > 0 {
+                    // Only the immediately previous packet has an in-band FEC copy in this one.
+                    // Any earlier missing frames get libopus PLC before that copy is recovered.
+                    for _ in 0..inbound_gap.saturating_sub(1) {
+                        foreign.conceal(missing_samples, &mut m.foreign_pcm);
+                        self.media_stats.audio_frames_concealed =
+                            self.media_stats.audio_frames_concealed.saturating_add(1);
+                    }
+                    let before = m.foreign_pcm.len();
+                    let recovered =
+                        foreign.recover_previous(&encoded, missing_samples, &mut m.foreign_pcm);
+                    if !recovered || m.foreign_pcm.len() == before {
+                        m.foreign_pcm.truncate(before);
+                        foreign.conceal(missing_samples, &mut m.foreign_pcm);
+                        self.media_stats.audio_frames_concealed =
+                            self.media_stats.audio_frames_concealed.saturating_add(1);
+                    }
+                }
+                let before_current = m.foreign_pcm.len();
                 let mut decoded_ok = false;
                 match foreign.decode(&encoded, &mut m.foreign_pcm) {
                     Ok(()) => {
@@ -3929,7 +4029,7 @@ impl CallEngine {
                     }
                     Err(e) => {
                         log::debug!("voip: foreign audio decode failed: {e}");
-                        m.foreign_pcm.clear();
+                        m.foreign_pcm.truncate(before_current);
                         foreign.conceal(samples, &mut m.foreign_pcm);
                         self.media_stats.audio_frames_concealed =
                             self.media_stats.audio_frames_concealed.saturating_add(1);
@@ -4402,6 +4502,11 @@ impl CallEngine {
             // WAS installed left the speaker silent for that participant with the counter naming a
             // cause that was not true.
             let participant_id = participant.participant_id.clone();
+            let gap = group.observe_foreign_sequence(
+                &participant_id,
+                participant.header.ssrc,
+                participant.header.sequence_number,
+            );
             if !group.foreign_decoders.contains_key(&participant_id)
                 && let Some(factory) = self.foreign_audio_factory.as_ref()
                 && let Some(codec) = factory.create()
@@ -4439,7 +4544,27 @@ impl CallEngine {
                     self.media_stats.audio_frames_concealed.saturating_add(1);
                 return;
             }
+            let samples = super::opus_packet_shape(&encoded)
+                .and_then(|shape| shape.total_samples(audio.format.rtp_clock_rate))
+                .unwrap_or(audio.format.samples_per_frame) as usize;
+            let missing_samples = audio.format.samples_per_frame as usize;
             let mut pcm = Vec::new();
+            if gap > 0 {
+                for _ in 0..gap.saturating_sub(1) {
+                    decoder.conceal(missing_samples, &mut pcm);
+                    self.media_stats.audio_frames_concealed =
+                        self.media_stats.audio_frames_concealed.saturating_add(1);
+                }
+                let before = pcm.len();
+                let recovered = decoder.recover_previous(&encoded, missing_samples, &mut pcm);
+                if !recovered || pcm.len() == before {
+                    pcm.truncate(before);
+                    decoder.conceal(missing_samples, &mut pcm);
+                    self.media_stats.audio_frames_concealed =
+                        self.media_stats.audio_frames_concealed.saturating_add(1);
+                }
+            }
+            let before_current = pcm.len();
             match decoder.decode(&encoded, &mut pcm) {
                 Ok(()) => {
                     self.media_stats.foreign_frames_decoded =
@@ -4447,8 +4572,8 @@ impl CallEngine {
                 }
                 Err(e) => {
                     log::debug!("voip: participant foreign audio decode failed: {e}");
-                    pcm.clear();
-                    decoder.conceal(audio.format.samples_per_frame as usize, &mut pcm);
+                    pcm.truncate(before_current);
+                    decoder.conceal(samples, &mut pcm);
                     self.media_stats.audio_frames_concealed =
                         self.media_stats.audio_frames_concealed.saturating_add(1);
                 }
@@ -7325,6 +7450,104 @@ mod encoded_tests {
         assert!(
             heard.contains(&4321),
             "and what it decoded has to be what the consumer hears"
+        );
+    }
+
+    #[cfg(not(feature = "voip-mlow"))]
+    struct RecoverToConstant;
+
+    #[cfg(not(feature = "voip-mlow"))]
+    impl ForeignAudioCodec for RecoverToConstant {
+        fn decode(
+            &mut self,
+            _payload: &[u8],
+            out: &mut Vec<i16>,
+        ) -> Result<(), crate::voip::audio::ForeignCodecError> {
+            out.extend(core::iter::repeat_n(4321, MIC_FRAME_SAMPLES));
+            Ok(())
+        }
+
+        fn conceal(&mut self, samples: usize, out: &mut Vec<i16>) {
+            out.resize(out.len() + samples, 0);
+        }
+
+        fn recover_previous(
+            &mut self,
+            _payload: &[u8],
+            samples: usize,
+            out: &mut Vec<i16>,
+        ) -> bool {
+            out.extend(core::iter::repeat_n(7777, samples));
+            true
+        }
+
+        fn encode(
+            &mut self,
+            _pcm: &[i16],
+            _out: &mut Vec<u8>,
+        ) -> Result<(), crate::voip::audio::ForeignCodecError> {
+            Err(crate::voip::audio::ForeignCodecError::InvalidPayload)
+        }
+    }
+
+    #[cfg(not(feature = "voip-mlow"))]
+    #[test]
+    fn a_missing_opus_packet_is_recovered_from_the_next_packets_inband_fec() {
+        let mut cfg = config();
+        cfg.audio = AudioConfig::OPUS_PCM;
+        let mut eng = CallEngine::new(cfg.clone(), Box::new(SequentialTxIds::new()))
+            .expect("standard Opus PCM does not need the MLOW codec")
+            .with_foreign_audio_codec(Box::new(RecoverToConstant));
+        eng.start(0, 0);
+        let _ = drain(&mut eng);
+        let success = allocation_success(&eng);
+        eng.handle_input(0, Input::RelayPacket(&success));
+        let _ = drain(&mut eng);
+
+        let mut peer = MediaPipeline::new(&MediaPipelineParams {
+            call_key: &cfg.call_key,
+            self_lid: PEER_LID,
+            peer_lid: SELF_LID,
+            ssrc: cfg.ssrc,
+            samples_per_packet: AudioFormat::OPUS_16KHZ_60MS.rtp_timestamp_step,
+            warp_mi_tag_len: cfg.warp_mi_tag_len,
+        })
+        .expect("peer pipeline");
+        assert!(peer.set_audio_payload_type(AudioFormat::OPUS_16KHZ_60MS.rtp_payload_type));
+
+        let mut heard = Vec::new();
+        for n in 0..4u64 {
+            let packet = peer.protect_audio(&[0xE8, 0x11, 0x22, 0x33]);
+            if n != 2 {
+                eng.handle_input(1 + n * 60, Input::RelayPacket(&packet));
+            }
+            for tick in 0..3u64 {
+                eng.handle_input(1 + n * 60 + tick * 20, Input::Timeout);
+                for output in drain(&mut eng) {
+                    if let Output::Playout(frame) = output {
+                        heard.extend(frame);
+                    }
+                }
+            }
+        }
+        for tick in 0..8u64 {
+            eng.handle_input(241 + tick * 20, Input::Timeout);
+            for output in drain(&mut eng) {
+                if let Output::Playout(frame) = output {
+                    heard.extend(frame);
+                }
+            }
+        }
+
+        assert!(
+            heard.contains(&7777),
+            "the lost packet's FEC copy must reach playout"
+        );
+        assert_eq!(eng.media_stats().foreign_frames_decoded, 3);
+        assert_eq!(
+            eng.media_stats().audio_frames_concealed,
+            0,
+            "FEC recovery is not concealment"
         );
     }
 

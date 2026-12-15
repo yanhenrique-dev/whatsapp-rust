@@ -91,6 +91,14 @@ pub trait ForeignAudioCodec: crate::sync_marker::MaybeSend {
     /// Append `samples` of concealment for a packet that was lost or could not be decoded.
     fn conceal(&mut self, samples: usize, out: &mut Vec<i16>);
 
+    /// Recover the previous lost frame from in-band FEC carried in the next packet's `payload`,
+    /// appending `samples` to `out` and returning true. Codecs without in-band FEC keep the
+    /// default, which appends nothing and returns false.
+    fn recover_previous(&mut self, payload: &[u8], samples: usize, out: &mut Vec<i16>) -> bool {
+        let _ = (payload, samples, out);
+        false
+    }
+
     /// Encode one frame of PCM, appending to `out` under the same contract as `decode`.
     fn encode(&mut self, pcm: &[i16], out: &mut Vec<u8>) -> Result<(), ForeignCodecError>;
 }

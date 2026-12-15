@@ -15,13 +15,16 @@ pub const WA_SAMPLE_RATE: u32 = 16_000;
 pub const WA_FRAME_SAMPLES: usize = 960;
 /// Opus permits at most 120 ms in one packet; the decoder emits 16 kHz PCM.
 pub const WA_DECODE_MAX_SAMPLES: usize = 1_920;
-/// Standard Opus defaults for WhatsApp calls: 32 kbit/s at complexity 8 is a conservative step up
-/// from the earlier 24 kbit/s at complexity 5, spending a little more CPU for clearer speech
-/// without leaving the bitrate range WhatsApp's Opus peers expect.
+/// Standard Opus defaults for WhatsApp calls: 40 kbit/s at complexity 10 spends a little more CPU
+/// and bandwidth for clearer speech than the earlier 24 kbit/s at complexity 5 while staying in
+/// the bitrate range WhatsApp's Opus peers expect.
 #[cfg(feature = "voip-libopus")]
-const WA_STANDARD_BITRATE: i32 = 32_000;
+const WA_STANDARD_BITRATE: i32 = 40_000;
 #[cfg(feature = "voip-libopus")]
-const WA_STANDARD_COMPLEXITY: i32 = 8;
+const WA_STANDARD_COMPLEXITY: i32 = 10;
+/// The packet loss percentage the encoder optimizes its in-band FEC for: around one frame in ten.
+#[cfg(feature = "voip-libopus")]
+const WA_STANDARD_PACKET_LOSS_PERC: i32 = 10;
 /// MLOW's CELT escape keeps its original settings: it has a different interoperability contract
 /// with WhatsApp's MLOW peers, so it is not tuned alongside the standard encoder.
 #[cfg(feature = "voip-libopus")]
@@ -53,6 +56,10 @@ pub enum OpusAudioError {
     Complexity(#[source] opus::Error),
     #[error("opus set_dtx: {0}")]
     Dtx(#[source] opus::Error),
+    #[error("opus set_inband_fec: {0}")]
+    InbandFec(#[source] opus::Error),
+    #[error("opus set_packet_loss_perc: {0}")]
+    PacketLossPerc(#[source] opus::Error),
     #[error("WaOpusEncoder expects exactly {expected} samples, got {actual}")]
     FrameSize { expected: usize, actual: usize },
     #[error("opus encode: {0}")]
@@ -81,6 +88,10 @@ impl WaOpusEncoder {
         let mut enc = Encoder::new(WA_SAMPLE_RATE, Channels::Mono, Application::Voip)
             .map_err(OpusAudioError::EncoderInit)?;
         Self::finish_init(&mut enc, WA_STANDARD_BITRATE, WA_STANDARD_COMPLEXITY)?;
+        enc.set_inband_fec(true)
+            .map_err(OpusAudioError::InbandFec)?;
+        enc.set_packet_loss_perc(WA_STANDARD_PACKET_LOSS_PERC)
+            .map_err(OpusAudioError::PacketLossPerc)?;
         Ok(Self {
             enc,
             frame_samples: WA_FRAME_SAMPLES,
@@ -159,6 +170,7 @@ impl WaOpusDecoder {
             &mut self.pcm_scratch,
             opus,
             WA_DECODE_MAX_SAMPLES,
+            false,
         )
     }
 
@@ -166,7 +178,19 @@ impl WaOpusDecoder {
     /// `opus_decode` run packet-loss concealment. The returned view is valid until the next decode
     /// or conceal.
     pub fn conceal(&mut self) -> Result<&[i16]> {
-        Self::decode_packet(&mut self.dec, &mut self.pcm_scratch, &[], WA_FRAME_SAMPLES)
+        Self::decode_packet(
+            &mut self.dec,
+            &mut self.pcm_scratch,
+            &[],
+            WA_FRAME_SAMPLES,
+            false,
+        )
+    }
+
+    /// Recover the previous lost frame from the in-band FEC carried by `opus`, which is the next
+    /// packet's payload. Returns an error when the packet carries no usable FEC copy.
+    pub fn recover(&mut self, opus: &[u8], samples: usize) -> Result<&[i16]> {
+        Self::decode_packet(&mut self.dec, &mut self.pcm_scratch, opus, samples, true)
     }
 
     fn decode_packet<'a>(
@@ -174,10 +198,11 @@ impl WaOpusDecoder {
         pcm_scratch: &'a mut Vec<i16>,
         opus: &[u8],
         scratch_samples: usize,
+        fec: bool,
     ) -> Result<&'a [i16]> {
         pcm_scratch.resize(scratch_samples, 0);
         let n = dec
-            .decode(opus, pcm_scratch, false)
+            .decode(opus, pcm_scratch, fec)
             .map_err(OpusAudioError::Decode)?;
         pcm_scratch.truncate(n);
         Ok(pcm_scratch)
@@ -194,6 +219,7 @@ impl WaOpusDecoder {
             &mut self.pcm_scratch,
             &self.packet_scratch,
             WA_DECODE_MAX_SAMPLES,
+            false,
         )
     }
 }
@@ -283,6 +309,16 @@ impl wacore::voip::ForeignAudioCodec for LibopusAudioCodec {
             }
             let remaining = samples - (out.len() - start);
             out.extend_from_slice(&frame[..frame.len().min(remaining)]);
+        }
+    }
+
+    fn recover_previous(&mut self, payload: &[u8], samples: usize, out: &mut Vec<i16>) -> bool {
+        match self.decoder.recover(payload, samples) {
+            Ok(pcm) if !pcm.is_empty() => {
+                out.extend_from_slice(pcm);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -420,9 +456,47 @@ mod tests {
     fn standard_encoder_uses_call_quality_settings() {
         let mut enc = WaOpusEncoder::new().unwrap();
 
-        assert_eq!(enc.enc.get_bitrate().unwrap(), Bitrate::Bits(32_000));
-        assert_eq!(enc.enc.get_complexity().unwrap(), 8);
+        assert_eq!(enc.enc.get_bitrate().unwrap(), Bitrate::Bits(40_000));
+        assert_eq!(enc.enc.get_complexity().unwrap(), 10);
         assert!(enc.enc.get_dtx().unwrap());
+        assert!(enc.enc.get_inband_fec().unwrap());
+        assert_eq!(enc.enc.get_packet_loss_perc().unwrap(), 10);
+    }
+
+    #[test]
+    fn standard_opus_recovers_a_lost_frame_from_the_next_packets_fec() {
+        use wacore::voip::ForeignAudioCodec as _;
+
+        let mut enc = WaOpusEncoder::new().unwrap();
+        let mut codec = LibopusAudioCodec::new().unwrap();
+        let frames: Vec<Vec<i16>> = (0..6)
+            .map(|frame| {
+                (0..WA_FRAME_SAMPLES)
+                    .map(|index| {
+                        let t = (frame * WA_FRAME_SAMPLES + index) as f32 / WA_SAMPLE_RATE as f32;
+                        (8_000.0
+                            * (std::f32::consts::TAU * 440.0 * (t + 0.13 * frame as f32)).sin())
+                            as i16
+                    })
+                    .collect()
+            })
+            .collect();
+        let packets: Vec<Vec<u8>> = frames.iter().map(|pcm| enc.encode(pcm).unwrap()).collect();
+        let mut out = Vec::new();
+        for packet in &packets[..3] {
+            codec.decode(packet, &mut out).unwrap();
+            out.clear();
+        }
+        let recovered = codec.recover_previous(&packets[4], WA_FRAME_SAMPLES, &mut out);
+        assert!(
+            recovered,
+            "a standard Opus packet must carry in-band FEC for the frame before it"
+        );
+        assert_eq!(out.len(), WA_FRAME_SAMPLES);
+        assert!(
+            out.iter().any(|&sample| sample != 0),
+            "the recovered frame must carry audio, not silence"
+        );
     }
 
     #[test]
