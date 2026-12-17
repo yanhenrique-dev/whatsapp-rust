@@ -2759,6 +2759,50 @@ pub(crate) struct PendingOutgoing {
     media: Arc<dyn VoipMediaSession>,
 }
 
+/// Whether one received access unit may go to the sink after a reference frame was shed. While
+/// awaiting recovery only a real IDR can continue the stream; parameter sets alone are skipped
+/// because a decoder cannot restart on them.
+fn forward_after_drop(frame: &VideoFrame, awaiting_keyframe: &mut bool) -> bool {
+    if !*awaiting_keyframe {
+        return true;
+    }
+    if !wacore::voip::h264::au_has_idr(&frame.data) {
+        return false;
+    }
+    *awaiting_keyframe = false;
+    true
+}
+
+/// Forward one call's received access units to the currently attached sink. A sink whose bounded
+/// queue is full has shed a reference frame: hold later pictures back and ask the peer for a
+/// keyframe so the decoder recovers instead of decoding deltas against a picture it never got.
+fn spawn_video_forwarder(
+    client: &dyn DirectCallHost,
+    video_out_rx: async_channel::Receiver<VideoFrame>,
+    sink_slot: Arc<std::sync::Mutex<Option<async_channel::Sender<VideoFrame>>>>,
+    control: VideoControlSender,
+    generation: u64,
+) {
+    client.runtime().spawn_detached(Box::pin(async move {
+        let mut awaiting_keyframe = false;
+        while let Ok(mut frame) = video_out_rx.recv().await {
+            if !forward_after_drop(&frame, &mut awaiting_keyframe) {
+                continue;
+            }
+            frame.generation = generation;
+            let tx = sink_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(tx) = tx
+                && let Err(async_channel::TrySendError::Full(_)) = tx.try_send(frame)
+            {
+                awaiting_keyframe = true;
+                let _ = control.send(VideoControl::RequestPeerKeyframe(
+                    KeyframeUrgency::Coalesced,
+                ));
+            }
+        }
+    }));
+}
+
 /// Take the video plumbing's loop halves and wire the out-drain, yielding the neutral channels the
 /// backend's `open` consumes. Shared by the outgoing relay-attach path and the other three.
 fn take_video_channels(
@@ -2771,15 +2815,13 @@ fn take_video_channels(
     let control_sender = video_shared.ctl_tx.clone();
     let (video_out, video_out_rx) = async_channel::bounded::<VideoFrame>(VIDEO_OUT_CHANNEL_CAP);
     let sink_slot = video_shared.sink_slot.clone();
-    client.runtime().spawn_detached(Box::pin(async move {
-        while let Ok(mut frame) = video_out_rx.recv().await {
-            frame.generation = generation;
-            let tx = sink_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(tx) = tx {
-                let _ = tx.try_send(frame);
-            }
-        }
-    }));
+    spawn_video_forwarder(
+        client,
+        video_out_rx,
+        sink_slot,
+        control_sender.clone(),
+        generation,
+    );
     let _ = ended;
     wacore::voip_control::MediaVideoChannels::builder()
         .control(control)
@@ -3626,15 +3668,13 @@ async fn open_registered_media_host(
     // Drain the loop's output into whatever sink is currently attached (swappable mid-call).
     let sink_slot = video_shared.sink_slot.clone();
     let generation = registration.generation;
-    client.runtime().spawn_detached(Box::pin(async move {
-        while let Ok(mut frame) = video_out_rx.recv().await {
-            frame.generation = generation;
-            let tx = sink_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(tx) = tx {
-                let _ = tx.try_send(frame);
-            }
-        }
-    }));
+    spawn_video_forwarder(
+        &*client,
+        video_out_rx,
+        sink_slot,
+        video_ctl_sender.clone(),
+        generation,
+    );
     if let Some(v) = &video {
         // `.video()` from the start: attach the endpoints now.
         video_shared.attach_endpoints(&*client, &v.source, &v.sink, registration.ended.clone());
@@ -7678,15 +7718,70 @@ mod tests {
         let accept_ref = accept.as_node_ref();
         let accept_action = &accept_ref.children().expect("accept action")[0];
         assert!(accept_action.get_optional_child("video").is_some());
-        assert!(
-            accept_action.get_optional_child("capability").is_none(),
-            "captured video accepts omit capability"
+        assert_eq!(
+            accept_action
+                .get_optional_child("capability")
+                .and_then(|capability| capability.content_bytes()),
+            Some(CAPABILITY_STANDARD_OPUS_OFFER.as_slice()),
+            "the video accept must name standard Opus so the caller does not keep encoding MLOW"
         );
         assert_eq!(
             accept_action
                 .get_optional_child("voip_settings")
                 .and_then(|settings| settings.content_bytes()),
             Some(standard_opus_voip_settings(true))
+        );
+    }
+
+    #[test]
+    fn a_shed_reference_frame_holds_deltas_until_an_idr() {
+        let frame = |inner: &[u8]| {
+            VideoFrame::builder()
+                .data(inner.to_vec())
+                .keyframe(true)
+                .orientation(0)
+                .timestamp(0)
+                .generation(0)
+                .build()
+        };
+        let parameters = [0, 0, 0, 1, 0x67, 66, 0xc0, 31];
+        let delta = [0, 0, 0, 1, 0x41, 0x9a];
+        let idr = [0, 0, 0, 1, 0x65, 0x88, 0x84];
+
+        let mut awaiting = true;
+        assert!(
+            !forward_after_drop(&frame(&parameters), &mut awaiting),
+            "parameter sets do not resynchronise a lost stream"
+        );
+        assert!(!forward_after_drop(&frame(&delta), &mut awaiting));
+        assert!(awaiting);
+        assert!(forward_after_drop(&frame(&idr), &mut awaiting));
+        assert!(!awaiting);
+        assert!(forward_after_drop(&frame(&delta), &mut awaiting));
+    }
+
+    #[test]
+    fn default_mlow_video_answer_keeps_the_captured_shape_without_capability() {
+        let (_preaccept, accept) = build_answer_signaling(
+            &incoming_offer(true),
+            AudioFormat::MLOW_16KHZ_60MS,
+            true,
+            false,
+            "PREACCEPT-MLOW-VIDEO-ID",
+            "ACCEPT-MLOW-VIDEO-ID",
+        )
+        .expect("video answer signaling");
+
+        let accept_ref = accept.as_node_ref();
+        let accept_action = &accept_ref.children().expect("accept action")[0];
+        assert!(accept_action.get_optional_child("video").is_some());
+        assert!(
+            accept_action.get_optional_child("capability").is_none(),
+            "the default video accept keeps the captured shape without a capability child"
+        );
+        assert!(
+            accept_action.get_optional_child("voip_settings").is_none(),
+            "MLOW uses the peer's default settings"
         );
     }
 

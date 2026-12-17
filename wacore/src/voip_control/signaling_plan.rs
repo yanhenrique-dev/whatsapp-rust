@@ -133,6 +133,23 @@ fn answer_preaccept_capability(video: bool, audio: AudioFormat) -> &'static [u8]
     }
 }
 
+fn answer_accept_capability(video: bool, audio: AudioFormat) -> Option<&'static [u8]> {
+    let standard_opus = matches!(audio.rtp_profile, AudioRtpProfile::StandardOpus);
+    if standard_opus {
+        // An answer must name standard Opus even when it is a video-from-start accept. The
+        // captured video accept with the default MLOW carries no capability child, but leaving
+        // it out here leaves the caller encoding MLOW while this side decodes native Opus: both
+        // directions are silent. Audio accepts already advertised the same blob.
+        Some(&CAPABILITY_STANDARD_OPUS_OFFER)
+    } else if video {
+        // Keep the captured from-start video accept shape when the default MLOW container is in
+        // use.
+        None
+    } else {
+        Some(&CAPABILITY_OFFER)
+    }
+}
+
 pub fn build_answer_signaling(
     incoming: &IncomingCall,
     audio: AudioFormat,
@@ -178,15 +195,10 @@ pub fn build_answer_signaling(
         rte: None,
         voip_settings: standard_opus
             .then(|| standard_opus_voip_settings(audio.rtp_clock_rate == 48_000)),
-        // A captured from-start video accept carries no capability child; audio answers advertise
-        // the selected MLOW/standard-Opus capability.
-        capability: if video {
-            None
-        } else if standard_opus {
-            Some(&CAPABILITY_STANDARD_OPUS_OFFER)
-        } else {
-            Some(&CAPABILITY_OFFER)
-        },
+        // Video accepts normally omit the capability child, matching WhatsApp's default MLOW
+        // answer; a standard-Opus answer still has to advertise its codec so the caller does not
+        // keep sending MLOW.
+        capability: answer_accept_capability(video, audio),
         video,
         peer_abtest_bucket: metadata.and_then(|offer| offer.peer_abtest_bucket.as_deref()),
         peer_abtest_bucket_id_list: metadata
