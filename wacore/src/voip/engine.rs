@@ -837,10 +837,15 @@ mod audio_reorder_tests {
         let mut late = 0;
         push(&mut reorder, 0, 7, 1, &mut ready, &mut late);
         assert_eq!(sequences(&mut ready), vec![1]);
-        push(&mut reorder, 5, 7, 3, &mut ready, &mut late);
-        reorder.flush_due(5 + AUDIO_REORDER_HOLD_MS - 1, &mut ready);
+        push(&mut reorder, 10, 7, 3, &mut ready, &mut late);
+        assert_eq!(
+            reorder.deadline(),
+            Some(10 + AUDIO_REORDER_HOLD_MS),
+            "the engine must wake at the hold deadline even without a playout timer"
+        );
+        reorder.flush_due(10 + AUDIO_REORDER_HOLD_MS - 1, &mut ready);
         assert!(ready.is_empty(), "still inside the hold window");
-        reorder.flush_due(5 + AUDIO_REORDER_HOLD_MS, &mut ready);
+        reorder.flush_due(10 + AUDIO_REORDER_HOLD_MS, &mut ready);
         assert_eq!(sequences(&mut ready), vec![3]);
     }
 
@@ -991,6 +996,13 @@ impl AudioReorder {
             self.held.push(packet);
             break;
         }
+    }
+
+    fn deadline(&self) -> Option<Millis> {
+        self.held
+            .iter()
+            .map(|packet| packet.received_at.saturating_add(AUDIO_REORDER_HOLD_MS))
+            .min()
     }
 
     fn flush_due(&mut self, now: Millis, ready: &mut Vec<BufferedAudioPacket>) {
@@ -2945,7 +2957,9 @@ impl CallEngine {
         if !self.started || self.terminated || self.group.is_some() {
             return false;
         }
-        if now >= self.direct_reconnect_window_deadline {
+        if now >= self.direct_reconnect_window_deadline
+            && (self.allocated || self.direct_reconnect_attempts == 0)
+        {
             self.direct_reconnect_attempts = 0;
             self.direct_reconnect_window_deadline = now + DIRECT_RELAY_RECONNECT_WINDOW_MS;
         }
@@ -3063,6 +3077,9 @@ impl CallEngine {
         if let Some(m) = &self.media {
             next = next.min(m.playout_deadline);
             next = next.min(self.rtcp_deadline);
+            if let Some(deadline) = m.audio_reorder.deadline() {
+                next = next.min(deadline);
+            }
             if self.group.is_none()
                 && let Some(video) = m.video.as_ref().filter(|v| v.active)
                 && let Some((stream, deadline)) = video.peer_keyframe_pending
