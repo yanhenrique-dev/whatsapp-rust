@@ -628,6 +628,9 @@ async fn start_group_accept(
     else {
         return Err(CallError::NotAnOffer);
     };
+    // A group call's roster media mode is authoritative. Some clients omit or lag the offer's
+    // `<video>` child on group invitations, while the roster still carries the call's real mode.
+    let mut offered_video = *offered_video;
     if call_id.is_empty() {
         return Err(CallError::EmptyCallId);
     }
@@ -636,9 +639,6 @@ async fn start_group_accept(
         return Err(CallError::Media(
             "video RTP timestamp stride must be non-zero",
         ));
-    }
-    if video.is_some() && !offered_video {
-        return Err(CallError::VideoNotOffered);
     }
     let registry = host.call_registry();
     let group_generation = if incoming.group.is_some() {
@@ -666,13 +666,11 @@ async fn start_group_accept(
         ),
         None => None,
     };
-    if group
-        .as_ref()
-        .is_some_and(|group| (group.media == "video") != *offered_video)
-    {
-        return Err(CallError::Response(
-            "group offer signaling and roster media modes differ".to_string(),
-        ));
+    if let Some(group) = group.as_ref() {
+        offered_video = group.media == "video";
+    }
+    if video.is_some() && !offered_video {
+        return Err(CallError::VideoNotOffered);
     }
     let is_group = group.is_some();
     let mut needs_group_relay = is_group
@@ -725,13 +723,11 @@ async fn start_group_accept(
         group = registry
             .group_state_if_current(call_id, generation)
             .and_then(|state| state.snapshot().cloned());
-        if group
-            .as_ref()
-            .is_some_and(|group| (group.media == "video") != *offered_video)
-        {
-            return Err(CallError::Response(
-                "group offer signaling and roster media modes differ".to_string(),
-            ));
+        if let Some(group) = group.as_ref() {
+            offered_video = group.media == "video";
+        }
+        if video.is_some() && !offered_video {
+            return Err(CallError::VideoNotOffered);
         }
         // The transition lane may have waited while a relay arrived. A now-known context
         // follows normal prepare-before-accept ordering instead of the relay-trigger path.
@@ -789,7 +785,7 @@ async fn start_group_accept(
             );
             if group
                 .as_ref()
-                .is_some_and(|group| (group.media == "video") != *offered_video)
+                .is_some_and(|group| (group.media == "video") != offered_video)
             {
                 return Err(CallError::Response(
                     "group offer signaling and roster media modes differ".to_string(),
@@ -6950,8 +6946,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incoming_group_offer_rejects_conflicting_roster_media() {
-        let client = make_client().await;
+    async fn incoming_group_offer_uses_roster_media_over_the_offer_video_flag() {
+        use wacore::voip_control::fake_backend::FakeMediaBackend;
+
+        let backend = Arc::new(FakeMediaBackend::new());
+        let client = crate::test_utils::create_test_client_with_voip_backend(backend).await;
+        client
+            .persistence_manager()
+            .process_command(crate::store::commands::DeviceCommand::SetLid(Some(
+                Jid::new("111111111111111", Server::Lid).with_device(1),
+            )))
+            .await;
+        let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+        install_noise_transport(&client, transport).await;
+        client.set_connected_for_test(true);
+        // The offer says video, but the group roster says audio: the roster is authoritative.
         let mut incoming = incoming_offer(true);
         let call_id = incoming.action.call_id().to_string();
         let mut group = GroupCallUpdate::builder()
@@ -6983,35 +6992,31 @@ mod tests {
         let (_source_tx, source_rx) = async_channel::unbounded::<Bytes>();
         let (sink_tx, _sink_rx) = async_channel::unbounded::<EncodedAudioFrame>();
 
-        let result = client
+        // The eager answers follow the roster too instead of refusing the mismatch.
+        client
+            .voip()
+            .preaccept_group_invite(&incoming)
+            .await
+            .expect("preaccept follows the roster media mode");
+        client
+            .voip()
+            .accept_group_invite(&incoming)
+            .await
+            .expect("early accept follows the roster media mode");
+
+        let handle = client
             .voip()
             .accept(&incoming)
             .encoded_audio(AudioFormat::MLOW_16KHZ_60MS, source_rx, sink_tx)
             .start()
-            .await;
-
-        assert!(matches!(
-            result,
-            Err(CallError::Response(message))
-                if message == "group offer signaling and roster media modes differ"
-        ));
+            .await
+            .expect("the roster media mode is authoritative");
         assert!(
             client
                 .call_registry()
-                .is_current(incoming.action.call_id(), generation),
-            "conflicting media must fail before accepting or replacing the ringing generation"
+                .is_current(incoming.action.call_id(), generation)
         );
-        // The eager answers refuse the same offer instead of announcing a media mode.
-        for result in [
-            client.voip().preaccept_group_invite(&incoming).await,
-            client.voip().accept_group_invite(&incoming).await,
-        ] {
-            assert!(matches!(
-                result,
-                Err(CallError::Response(message))
-                    if message == "group offer signaling and roster media modes differ"
-            ));
-        }
+        handle.hangup_local().await;
     }
 
     fn register_relayless_group_offer(client: &Client) -> IncomingCall {

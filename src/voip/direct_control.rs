@@ -244,7 +244,6 @@ pub(crate) async fn answer_group_invite(
     let CallAction::Offer {
         call_id,
         call_creator,
-        is_video,
         ..
     } = &incoming.action
     else {
@@ -263,23 +262,18 @@ pub(crate) async fn answer_group_invite(
     if generation != retained_generation {
         return Err(CallError::CallEndedDuringSetup);
     }
-    // The same check the media accept makes, against the same current roster: the answer states
-    // a media mode, and the offer's signaling and roster must agree on which one. A newer roster
-    // for this ringing generation can correct the one the offer carried.
+    // The roster is authoritative for the media mode. An invitation's own signaling can lag or
+    // omit the video child, so a newer roster for this ringing generation corrects it.
     let group = registry
         .group_state_if_current(call_id, generation)
         .and_then(|state| state.snapshot().cloned())
         .ok_or(CallError::CallEndedDuringSetup)?;
-    if (group.media == "video") != *is_video {
-        return Err(CallError::Response(
-            "group offer signaling and roster media modes differ".to_string(),
-        ));
-    }
+    let video = group.media == "video";
     let id = host.generate_request_id();
     let node = if accept {
-        build_active_group_accept(call_id, call_creator, &id, *is_video)
+        build_active_group_accept(call_id, call_creator, &id, video)
     } else {
-        build_active_group_preaccept(call_id, call_creator, &id, *is_video)
+        build_active_group_preaccept(call_id, call_creator, &id, video)
     }
     .map_err(|error| CallError::Response(error.to_string()))?;
     host.send_node(node).await?;

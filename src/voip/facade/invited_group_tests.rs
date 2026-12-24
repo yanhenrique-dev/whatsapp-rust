@@ -271,19 +271,17 @@ async fn invitation_cancellation_during_relay_wait_terminates_and_reaps() {
 }
 
 #[tokio::test]
-async fn invitation_known_media_mismatch_emits_no_response() {
-    let (client, transport, incoming, generation) = fixture(false, "video").await;
-    let result = start(client.clone(), incoming.clone()).await.expect("task");
-    assert!(
-        matches!(result, Err(CallError::Response(message)) if message == "group offer signaling and roster media modes differ")
-    );
-    assert!(transport.sent().is_empty());
-    assert_eq!(
-        client
-            .call_registry()
-            .ringing_group_generation(incoming.action.call_id(), incoming.action.call_creator()),
-        Some(generation)
-    );
+async fn invitation_video_roster_without_offer_video_child_still_joins() {
+    // WhatsApp can send an invitation whose `<offer>` has no `<video>` child while its
+    // authoritative group roster says media="video". The roster mode wins instead of refusing
+    // the answer.
+    let (client, transport, incoming, _) = fixture(true, "video").await;
+    let handle = start(client.clone(), incoming.clone())
+        .await
+        .expect("task")
+        .expect("the roster media mode is authoritative");
+    assert_eq!(actions(&transport), ["preaccept", "accept"]);
+    handle.hangup_local().await;
 }
 
 #[tokio::test]

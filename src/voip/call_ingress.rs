@@ -396,7 +396,7 @@ pub(crate) async fn ingest_stanza_observed(
                 call.from.clone(),
                 call.action.call_creator().clone(),
             );
-            session.is_video = matches!(&call.action, CallAction::Offer { is_video: true, .. });
+            session.is_video = group.media == "video";
             session.peer_video_orientation = call
                 .video_orientation
                 .map(|orientation| (routed_call_sender(&call), orientation));
