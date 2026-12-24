@@ -100,6 +100,8 @@ impl std::fmt::Display for RelayDisconnectReason {
 pub enum RelayTransportEvent {
     /// The channel is open and ready to carry packets.
     Connected,
+    /// Outbound media the transport discarded under backpressure before it reached the wire.
+    OutboundDropped(u32),
     /// One packet (STUN/RTP/RTCP) arrived from the relay.
     PacketReceived(Bytes),
     /// Inbound media the transport discarded under backpressure before the call ever saw it.

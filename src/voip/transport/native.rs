@@ -17,6 +17,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::task::{Poll, ready};
 use std::time::Instant;
 
@@ -242,13 +243,24 @@ impl RelayStack {
     /// what is already in flight, so media still queued behind the congestion window would never
     /// leave.
     fn has_unacked_media(&mut self) -> bool {
-        self.open
-            && self.assoc.as_mut().is_some_and(|(_, assoc)| {
+        self.buffered_media_bytes() > 0
+    }
+
+    /// Bytes the open SCTP stream has accepted but not yet put on the wire and had
+    /// acknowledged. This is the queue that grows when the send rate exceeds the path.
+    fn buffered_media_bytes(&mut self) -> usize {
+        if !self.open {
+            return 0;
+        }
+        self.assoc
+            .as_mut()
+            .and_then(|(_, assoc)| {
                 assoc
                     .stream(MEDIA_STREAM_ID)
                     .and_then(|s| s.buffered_amount())
-                    .is_ok_and(|n| n > 0)
+                    .ok()
             })
+            .unwrap_or(0)
     }
 
     /// Feed one datagram off the relay socket.
@@ -691,6 +703,48 @@ async fn recv_datagram<S: DialDatagram + ?Sized>(socket: &S, buf: &mut [u8]) -> 
     .await
 }
 
+/// Accounting shared between a [`RelayMediaChannel`] and its driver task: what is waiting in the
+/// bounded outbound queue, what the SCTP stream still holds unacknowledged, and how many media
+/// packets the queue discarded because the driver fell behind.
+#[derive(Default)]
+struct RelayOutboundMetrics {
+    queued_bytes: AtomicUsize,
+    sctp_bytes: AtomicUsize,
+    dropped: AtomicU32,
+}
+
+impl RelayOutboundMetrics {
+    fn queued(&self, bytes: usize) {
+        self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn dequeued(&self, bytes: usize) {
+        let _ = self
+            .queued_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(bytes))
+            });
+    }
+
+    fn set_sctp(&self, bytes: usize) {
+        self.sctp_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    fn note_dropped(&self, packets: u32) {
+        self.dropped.fetch_add(packets, Ordering::Relaxed);
+    }
+
+    fn take_dropped(&self) -> u32 {
+        self.dropped.swap(0, Ordering::Relaxed)
+    }
+
+    fn backlog(&self) -> usize {
+        self.queued_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.sctp_bytes.load(Ordering::Relaxed))
+    }
+}
+
 /// An open relay media channel: STUN/RTP/RTCP travel as binary DataChannel messages.
 ///
 /// A handle onto `relay_driver`, which owns the socket and the whole protocol stack; everything
@@ -713,6 +767,8 @@ pub struct RelayMediaChannel {
     /// Kept so `reconnect` dials through the same hook; dropping it would send the rest of the
     /// call direct.
     dialer: Option<Arc<dyn DatagramDialer>>,
+    /// Outbound queue and SCTP backlog, shared with the driver task.
+    metrics: Arc<RelayOutboundMetrics>,
 }
 
 impl RelayMediaChannel {
@@ -789,6 +845,7 @@ async fn start_relay_media<S: DialDatagram + 'static>(
     let (events_tx, events_rx) = async_channel::bounded(RELAY_EVENT_CAP);
     let (finished_tx, finished_rx) = async_channel::bounded(1);
     let (open_tx, open_rx) = async_channel::bounded(1);
+    let metrics = Arc::new(RelayOutboundMetrics::default());
 
     let driver = runtime.spawn(Box::pin(relay_driver(
         socket,
@@ -797,6 +854,7 @@ async fn start_relay_media<S: DialDatagram + 'static>(
         events_tx,
         finished_tx,
         open_tx,
+        Arc::clone(&metrics),
     )));
     let channel = RelayMediaChannel {
         outbound: outbound_tx,
@@ -804,6 +862,7 @@ async fn start_relay_media<S: DialDatagram + 'static>(
         driver: std::sync::Mutex::new(Some(driver)),
         runtime,
         dialer,
+        metrics,
     };
 
     // The driver reports the open channel here and, separately, as the `Connected` event the call
@@ -818,24 +877,36 @@ async fn start_relay_media<S: DialDatagram + 'static>(
 #[async_trait]
 impl RelayTransport for RelayMediaChannel {
     async fn send(&self, data: Bytes) -> RelayResult<()> {
+        let len = data.len();
+        self.metrics.queued(len);
         match self.outbound.try_send(data) {
             Ok(()) => Ok(()),
             // The same trade the inbound side makes, in the other direction: a full queue means the
             // driver is not draining, and media is what a call can afford to lose. STUN is not --
-            // see `deliver` -- so it waits for a slot instead.
+            // see `deliver` -- so it waits for a slot instead. Media drops are counted and reported
+            // to the call loop, which turns them into a congestion signal instead of losing them.
             Err(async_channel::TrySendError::Full(data)) => {
+                self.metrics.dequeued(len);
                 if classify_relay_packet(&data) == RelayPacketKind::Stun {
                     self.outbound
                         .send(data)
                         .await
                         .map_err(|_| RelayTransportError::new(RelayTransportErrorKind::Closed))?;
+                    self.metrics.queued(len);
+                } else {
+                    self.metrics.note_dropped(1);
                 }
                 Ok(())
             }
             Err(async_channel::TrySendError::Closed(_)) => {
+                self.metrics.dequeued(len);
                 Err(RelayTransportError::new(RelayTransportErrorKind::Closed))
             }
         }
+    }
+
+    fn send_backlog(&self) -> usize {
+        self.metrics.backlog()
     }
 
     async fn disconnect(&self) {
@@ -1160,6 +1231,7 @@ async fn relay_driver<S: DialDatagram>(
     events: async_channel::Sender<RelayTransportEvent>,
     _finished: async_channel::Sender<()>,
     open: async_channel::Sender<Result<(), String>>,
+    metrics: Arc<RelayOutboundMetrics>,
 ) {
     let mut buf = vec![0u8; RELAY_DATAGRAM_BUF];
     // The stack's remote, not the flow's peer: behind a dialer the flow may be connected to a
@@ -1168,6 +1240,9 @@ async fn relay_driver<S: DialDatagram>(
     let mut announced = false;
     // Media discarded under backpressure since the last report. See `deliver`.
     let mut dropped_inbound = 0u32;
+    // Media the channel's send() discarded because the outbound queue was full, waiting for room
+    // in the event stream to report it to the call loop.
+    let mut dropped_outbound = 0u32;
     // `hung_up` is the outbound queue closing; `said_goodbye` is the close that follows once the
     // media taken off it has been acknowledged.
     let mut hung_up = false;
@@ -1179,6 +1254,16 @@ async fn relay_driver<S: DialDatagram>(
     // (where the caller drops media) rather than into the stack.
     let mut unsent: Option<BytesMut> = None;
     loop {
+        // Publish what the outbound path still holds, then report any sends that overflowed it.
+        metrics.set_sctp(stack.buffered_media_bytes());
+        dropped_outbound = dropped_outbound.saturating_add(metrics.take_dropped());
+        if dropped_outbound > 0
+            && events
+                .try_send(RelayTransportEvent::OutboundDropped(dropped_outbound))
+                .is_ok()
+        {
+            dropped_outbound = 0;
+        }
         // Flush, deliver, announce: everything the stack produced since the last wakeup, before
         // parking on the next one.
         while unsent.is_none()
@@ -1189,7 +1274,15 @@ async fn relay_driver<S: DialDatagram>(
                 Poll::Ready(Err(e)) => {
                     let reason =
                         RelayDisconnectReason::ReadError(format!("relay socket send: {e}"));
-                    finish(&events, &open, announced, dropped_inbound, reason).await;
+                    finish(
+                        &events,
+                        &open,
+                        announced,
+                        dropped_inbound,
+                        dropped_outbound,
+                        reason,
+                    )
+                    .await;
                     return;
                 }
                 Poll::Pending => unsent = Some(datagram),
@@ -1238,7 +1331,10 @@ async fn relay_driver<S: DialDatagram>(
                 Err(e) => Err(StackError::Failed(format!("relay socket recv: {e}"))),
             },
             queued = outbound.recv(), if unsent.is_none() && !hung_up => match queued {
-                Ok(packet) => stack.write_media(now(), &packet),
+                Ok(packet) => {
+                    metrics.dequeued(packet.len());
+                    stack.write_media(now(), &packet)
+                }
                 // `disconnect` closed the queue and it is now empty: the top of the loop says
                 // goodbye once the relay has acknowledged the media.
                 Err(_) => {
@@ -1258,7 +1354,15 @@ async fn relay_driver<S: DialDatagram>(
 
         if let Err(e) = step {
             debug!("voip: relay media channel ended: {e}");
-            finish(&events, &open, announced, dropped_inbound, e.into()).await;
+            finish(
+                &events,
+                &open,
+                announced,
+                dropped_inbound,
+                dropped_outbound,
+                e.into(),
+            )
+            .await;
             return;
         }
     }
@@ -1388,6 +1492,7 @@ async fn finish(
     open: &async_channel::Sender<Result<(), String>>,
     announced: bool,
     dropped: u32,
+    dropped_outbound: u32,
     reason: RelayDisconnectReason,
 ) {
     // Ahead of the disconnect, because the disconnect is the last thing the driver will ever send:
@@ -1395,6 +1500,11 @@ async fn finish(
     // that fails right after an overload would take the final burst with it and the call's closing
     // `media_stats()` would show the loss as if it never happened. Overload immediately before a
     // failure is precisely the overload worth attributing.
+    if announced && dropped_outbound > 0 {
+        let _ = events
+            .send(RelayTransportEvent::OutboundDropped(dropped_outbound))
+            .await;
+    }
     if announced && dropped > 0 {
         let _ = events
             .send(RelayTransportEvent::InboundDropped(dropped))
@@ -1410,6 +1520,49 @@ async fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn media_packet(sequence: u8) -> Bytes {
+        Bytes::from(vec![0x80, 0x60, 0x00, sequence, 0, 0, 0, 1, 0, 0, 0, 2])
+    }
+
+    #[test]
+    fn outbound_backlog_counts_queued_and_sctp_bytes() {
+        let metrics = RelayOutboundMetrics::default();
+        assert_eq!(metrics.backlog(), 0);
+        metrics.queued(120);
+        metrics.set_sctp(40);
+        assert_eq!(metrics.backlog(), 160);
+        metrics.dequeued(120);
+        assert_eq!(metrics.backlog(), 40);
+        metrics.dequeued(500);
+        assert_eq!(metrics.queued_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_outbound_queue_counts_dropped_media_and_reports_backlog() {
+        let (outbound, _outbound_rx) = async_channel::bounded(1);
+        let (_finished_tx, finished) = async_channel::bounded(1);
+        let metrics = Arc::new(RelayOutboundMetrics::default());
+        let channel = RelayMediaChannel {
+            outbound,
+            finished,
+            driver: std::sync::Mutex::new(None),
+            runtime: Arc::new(crate::runtime_impl::TokioRuntime),
+            dialer: None,
+            metrics: Arc::clone(&metrics),
+        };
+        let first = media_packet(1);
+        let dropped = media_packet(2);
+        channel.send(first.clone()).await.expect("first fits");
+        assert_eq!(channel.send_backlog(), first.len());
+        channel
+            .send(dropped)
+            .await
+            .expect("media drop is not fatal");
+        assert_eq!(channel.send_backlog(), first.len());
+        assert_eq!(metrics.take_dropped(), 1);
+        assert_eq!(metrics.take_dropped(), 0, "the count is handed over once");
+    }
 
     #[test]
     fn dialer_failure_preserves_nested_diagnostics_and_source() {
@@ -1739,7 +1892,7 @@ mod tests {
         let (tx, rx) = async_channel::unbounded();
         let (open_tx, _open_rx) = async_channel::unbounded();
 
-        finish(&tx, &open_tx, true, 7, RelayDisconnectReason::Closed).await;
+        finish(&tx, &open_tx, true, 7, 0, RelayDisconnectReason::Closed).await;
 
         let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(
@@ -2109,6 +2262,7 @@ mod loopback_relay {
             events_tx,
             finished_tx,
             open_tx,
+            Arc::new(RelayOutboundMetrics::default()),
         ));
         open_rx
             .recv()

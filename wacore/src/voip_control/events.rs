@@ -23,6 +23,24 @@ use super::{
     MediaVideoUpgradeToken,
 };
 
+/// Why outbound media was dropped before it reached the relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum OutboundMediaDropReason {
+    /// The call retired queued media for its own reasons: waiting for a keyframe, a
+    /// codec switch, a group epoch, video being disabled, or an FEC reset. This does
+    /// not say the path could not carry the media.
+    #[default]
+    Policy,
+    /// The call's own send queue exceeded its count or byte budget while the path
+    /// drained slower than the encoder produced.
+    SendQueue,
+    /// The relay transport reported a backlog above its congestion threshold.
+    TransportBacklog,
+    /// The relay transport's outbound queue was full and discarded a media packet.
+    TransportQueue,
+}
+
 /// One event in a call's public, ordered stream.
 ///
 /// `#[non_exhaustive]`: a later variant does not break a consumer that matches on the ones it knows.
@@ -118,6 +136,7 @@ pub enum CallEvent {
     OutboundMediaDropped {
         video_access_units: u32,
         packets: u32,
+        reason: OutboundMediaDropReason,
     },
     /// Audio RTP keeps arriving and none of it is becoming sound.
     AudioSilent {

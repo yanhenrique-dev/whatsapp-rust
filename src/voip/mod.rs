@@ -79,7 +79,7 @@ pub use wacore::voip_control::{
 pub use wacore::voip_control::group::{GroupCallState, GroupStateApply};
 pub use wacore::voip_control::{
     CallEvent, MediaKeyframeUrgency as KeyframeUrgency,
-    MediaVideoUpgradeToken as VideoUpgradeToken, VideoFecConfig,
+    MediaVideoUpgradeToken as VideoUpgradeToken, OutboundMediaDropReason, VideoFecConfig,
 };
 // The platform transport seam, beside the facade that consults it: a consumer installing one
 // through `Client::set_relay_transport_provider` reaches for the whole set below, and having to

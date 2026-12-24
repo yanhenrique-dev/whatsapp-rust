@@ -23,9 +23,9 @@ pub use wacore::voip_control::{
     MediaEvent, MediaGroupControlKind, MediaGroupEpoch, MediaGroupSpec, MediaGroupTransition,
     MediaKeyframeUrgency, MediaOpenContext, MediaRtcpFeedback, MediaRtcpReportBlock,
     MediaSessionKey, MediaSessionSpec, MediaSetupError, MediaSilenceReason, MediaStats,
-    MediaVideoChannels, MediaVideoUpgradeToken, TimedVideoFrame, VideoControl,
-    VideoControlReceiver, VideoFrame, VideoInput, VideoSink, VideoSource, VideoTeardownHook,
-    VoipMediaBackend, VoipMediaSession,
+    MediaVideoChannels, MediaVideoUpgradeToken, OutboundMediaDropReason, TimedVideoFrame,
+    VideoControl, VideoControlReceiver, VideoFrame, VideoInput, VideoSink, VideoSource,
+    VideoTeardownHook, VoipMediaBackend, VoipMediaSession,
 };
 
 #[cfg(feature = "voip-engine-wacore")]

@@ -26,8 +26,8 @@ use wacore::voip_control::{
     VoipMediaBackend, VoipMediaSession,
 };
 
-/// Three 60 ms frames absorb scheduling jitter without building a long capture delay.
-const MIC_CHANNEL_CAPACITY: usize = 3;
+/// Two 60 ms frames absorb scheduling jitter without building a long capture delay.
+const MIC_CHANNEL_CAPACITY: usize = 2;
 /// Mono 16 kHz 60 ms frame length the engine expects; a muted frame is zeroed only at this length.
 const WA_FRAME_SAMPLES: usize = 960;
 
@@ -529,6 +529,7 @@ fn build_channels(
                 MuteFeed {
                     src: source.frames(),
                     out: mic_tx,
+                    drain: mic_rx.clone(),
                     muted: ctx.muted.clone(),
                 }
                 .run(),
@@ -581,6 +582,8 @@ fn build_channels(
 struct MuteFeed {
     src: async_channel::Receiver<Vec<i16>>,
     out: async_channel::Sender<Vec<i16>>,
+    /// Receiver clone used only to drop the oldest queued frame when the engine is behind.
+    drain: async_channel::Receiver<Vec<i16>>,
     muted: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -591,8 +594,17 @@ impl MuteFeed {
             if self.muted.load(Ordering::Relaxed) && frame.len() == WA_FRAME_SAMPLES {
                 frame.fill(0);
             }
-            if self.out.send(frame).await.is_err() {
-                break;
+            // Keep the newest audio: waiting for room here would back up the capture queue and
+            // feed the echo canceller a stale reference.
+            match self.out.try_send(frame) {
+                Ok(()) => {}
+                Err(async_channel::TrySendError::Full(frame)) => {
+                    let _ = self.drain.try_recv();
+                    if self.out.try_send(frame).is_err() {
+                        // The engine took the freed slot first; this frame is the one let go.
+                    }
+                }
+                Err(async_channel::TrySendError::Closed(_)) => break,
             }
         }
     }

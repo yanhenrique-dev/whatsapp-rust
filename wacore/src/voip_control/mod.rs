@@ -47,7 +47,7 @@ pub mod signaling_plan;
 // The public, ordered call event stream. Moved out of the engine so the public API no longer names
 // an engine enum; the engine re-exports it as `crate::voip::CallEvent`.
 pub mod events;
-pub use events::CallEvent;
+pub use events::{CallEvent, OutboundMediaDropReason};
 
 // The relay `<relay>` parser: pure signaling metadata (endpoints, tokens, keys) that the control
 // plane reads before any engine exists. Names only `NodeRef` and `base64`, so it belongs here.
@@ -581,6 +581,10 @@ pub struct MediaStats {
     pub outbound_frames_without_encoder: u32,
     #[builder(default)]
     pub playout_trimmed_samples: u32,
+    /// Direct-call audio RTP packets discarded as late or duplicate reordering arrivals: their
+    /// sequence was already played or superseded by newer audio.
+    #[builder(default)]
+    pub audio_rtp_late_dropped: u32,
     #[builder(default)]
     pub inbound_pipe_dropped: u32,
     #[builder(default)]

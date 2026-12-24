@@ -1394,9 +1394,10 @@ fn spawn_call_event_listener(
                 CallEvent::OutboundMediaDropped {
                     video_access_units,
                     packets,
+                    reason,
                 } => {
                     warn!(
-                        "🎥 relay-send backpressure: dropped {video_access_units} complete video AUs / {packets} packets"
+                        "🎥 outbound media dropped ({reason:?}): {video_access_units} complete video AUs / {packets} packets"
                     );
                 }
                 CallEvent::PeerVideoStateChanged { .. } if handle.video_states().is_none() => {

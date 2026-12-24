@@ -342,6 +342,9 @@ fn window_delta(now: &CallMediaStats, then: &CallMediaStats) -> CallMediaStats {
         playout_trimmed_samples: now
             .playout_trimmed_samples
             .saturating_sub(then.playout_trimmed_samples),
+        audio_rtp_late_dropped: now
+            .audio_rtp_late_dropped
+            .saturating_sub(then.audio_rtp_late_dropped),
         inbound_pipe_dropped: now
             .inbound_pipe_dropped
             .saturating_sub(then.inbound_pipe_dropped),

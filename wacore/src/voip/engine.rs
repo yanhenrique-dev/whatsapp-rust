@@ -736,8 +736,279 @@ struct MediaState {
     /// Playout state for a PCM call. Not gated on the built-in codec: an injected `Opus` decoder
     /// feeds this very buffer, and without it the samples it produced would have nowhere to go.
     pcm: Option<PcmAudioState>,
+    /// Short hold-back for direct-call audio packets that arrive out of RTP sequence order. The
+    /// media DataChannel is unordered SCTP, so a reordered packet would otherwise be decoded after
+    /// newer audio and played in the wrong place.
+    audio_reorder: AudioReorder,
     /// `NEVER` for encoded I/O, which has no core-side playout timer.
     playout_deadline: Millis,
+}
+
+/// How long an audio packet ahead of a gap waits for the missing packet before being decoded.
+/// Short enough to flush on the next 20ms playout tick, far below one 60 ms frame.
+const AUDIO_REORDER_HOLD_MS: Millis = 15;
+/// Most packets held ahead of a gap at once.
+const AUDIO_REORDER_MAX_PACKETS: usize = 8;
+/// A sequence jump past this is a discontinuity, not reordering: stop waiting immediately.
+const AUDIO_REORDER_MAX_GAP: u16 = 32;
+
+struct BufferedAudioPacket {
+    received_at: Millis,
+    header: crate::voip::rtp::RtpHeader,
+    payload: Vec<u8>,
+    payload_len: usize,
+}
+
+#[cfg(test)]
+mod audio_reorder_tests {
+    use super::*;
+    use crate::voip::rtp::RtpHeader;
+
+    fn header(ssrc: u32, sequence_number: u16) -> RtpHeader {
+        RtpHeader {
+            marker: false,
+            payload_type: 120,
+            sequence_number,
+            timestamp: u32::from(sequence_number) * 960,
+            ssrc,
+            extension_word: None,
+            video_extension: None,
+        }
+    }
+
+    fn push(
+        reorder: &mut AudioReorder,
+        now: Millis,
+        ssrc: u32,
+        sequence: u16,
+        ready: &mut Vec<BufferedAudioPacket>,
+        late: &mut u32,
+    ) {
+        reorder.push(
+            now,
+            header(ssrc, sequence),
+            vec![sequence as u8],
+            1,
+            ready,
+            late,
+        );
+    }
+
+    fn sequences(ready: &mut Vec<BufferedAudioPacket>) -> Vec<u16> {
+        ready
+            .drain(..)
+            .map(|packet| packet.header.sequence_number)
+            .collect()
+    }
+
+    #[test]
+    fn an_out_of_order_packet_is_held_until_the_gap_arrives() {
+        let mut reorder = AudioReorder::default();
+        let mut ready = Vec::new();
+        let mut late = 0;
+        push(&mut reorder, 0, 7, 1, &mut ready, &mut late);
+        assert_eq!(sequences(&mut ready), vec![1]);
+
+        push(&mut reorder, 10, 7, 3, &mut ready, &mut late);
+        assert!(ready.is_empty(), "sequence 3 waits for 2");
+        assert_eq!(late, 0);
+
+        push(&mut reorder, 20, 7, 2, &mut ready, &mut late);
+        assert_eq!(sequences(&mut ready), vec![2, 3]);
+        assert_eq!(late, 0);
+    }
+
+    #[test]
+    fn a_late_or_duplicate_packet_is_counted_and_dropped() {
+        let mut reorder = AudioReorder::default();
+        let mut ready = Vec::new();
+        let mut late = 0;
+        for sequence in [1, 2, 1, 2] {
+            push(&mut reorder, 0, 7, sequence, &mut ready, &mut late);
+        }
+        assert_eq!(sequences(&mut ready), vec![1, 2]);
+        assert_eq!(late, 2);
+    }
+
+    #[test]
+    fn an_unfilled_gap_is_flushed_when_the_hold_expires() {
+        let mut reorder = AudioReorder::default();
+        let mut ready = Vec::new();
+        let mut late = 0;
+        push(&mut reorder, 0, 7, 1, &mut ready, &mut late);
+        assert_eq!(sequences(&mut ready), vec![1]);
+        push(&mut reorder, 5, 7, 3, &mut ready, &mut late);
+        reorder.flush_due(5 + AUDIO_REORDER_HOLD_MS - 1, &mut ready);
+        assert!(ready.is_empty(), "still inside the hold window");
+        reorder.flush_due(5 + AUDIO_REORDER_HOLD_MS, &mut ready);
+        assert_eq!(sequences(&mut ready), vec![3]);
+    }
+
+    #[test]
+    fn sequence_numbers_wrap_in_order() {
+        let mut reorder = AudioReorder::default();
+        let mut ready = Vec::new();
+        let mut late = 0;
+        push(&mut reorder, 0, 7, 65535, &mut ready, &mut late);
+        assert_eq!(sequences(&mut ready), vec![65535]);
+        push(&mut reorder, 10, 7, 1, &mut ready, &mut late);
+        assert!(ready.is_empty());
+        push(&mut reorder, 20, 7, 0, &mut ready, &mut late);
+        assert_eq!(sequences(&mut ready), vec![0, 1]);
+        assert_eq!(late, 0);
+    }
+
+    #[test]
+    fn a_new_ssrc_discards_held_packets_and_starts_over() {
+        let mut reorder = AudioReorder::default();
+        let mut ready = Vec::new();
+        let mut late = 0;
+        push(&mut reorder, 0, 7, 1, &mut ready, &mut late);
+        push(&mut reorder, 10, 7, 3, &mut ready, &mut late);
+        let _ = sequences(&mut ready);
+        push(&mut reorder, 20, 8, 10, &mut ready, &mut late);
+        assert_eq!(sequences(&mut ready), vec![10]);
+        assert_eq!(late, 1, "the stale held packet is accounted for");
+    }
+}
+
+#[derive(Default)]
+struct AudioReorder {
+    ssrc: Option<u32>,
+    next_sequence: Option<u16>,
+    held: Vec<BufferedAudioPacket>,
+}
+
+impl AudioReorder {
+    fn signed_diff(sequence: u16, expected: u16) -> i16 {
+        sequence.wrapping_sub(expected) as i16
+    }
+
+    fn advance(&mut self, sequence: u16) {
+        self.next_sequence = Some(sequence.wrapping_add(1));
+    }
+
+    fn deliver(&mut self, packet: BufferedAudioPacket, ready: &mut Vec<BufferedAudioPacket>) {
+        self.advance(packet.header.sequence_number);
+        ready.push(packet);
+    }
+
+    /// Deliver held packets that are now the next expected sequence, in order.
+    fn drain_contiguous(&mut self, ready: &mut Vec<BufferedAudioPacket>) {
+        while let Some(expected) = self.next_sequence {
+            let Some(index) = self
+                .held
+                .iter()
+                .position(|packet| packet.header.sequence_number == expected)
+            else {
+                break;
+            };
+            let packet = self.held.remove(index);
+            self.deliver(packet, ready);
+        }
+    }
+
+    /// Give up on the missing sequence and deliver the earliest held packet, then any packet that
+    /// becomes contiguous. The gap is left for `observe_sequence` to conceal or recover.
+    fn deliver_earliest_held(&mut self, ready: &mut Vec<BufferedAudioPacket>) {
+        let Some(expected) = self.next_sequence else {
+            return;
+        };
+        let Some(index) = self
+            .held
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, packet)| {
+                Self::signed_diff(packet.header.sequence_number, expected).max(0)
+            })
+            .map(|(index, _)| index)
+        else {
+            return;
+        };
+        let packet = self.held.remove(index);
+        self.deliver(packet, ready);
+        self.drain_contiguous(ready);
+    }
+
+    fn push(
+        &mut self,
+        now: Millis,
+        header: crate::voip::rtp::RtpHeader,
+        payload: Vec<u8>,
+        payload_len: usize,
+        ready: &mut Vec<BufferedAudioPacket>,
+        late_dropped: &mut u32,
+    ) {
+        let packet = BufferedAudioPacket {
+            received_at: now,
+            header,
+            payload,
+            payload_len,
+        };
+        if self.ssrc != Some(header.ssrc) {
+            *late_dropped = late_dropped.saturating_add(self.held.len() as u32);
+            self.held.clear();
+            self.ssrc = Some(header.ssrc);
+            self.deliver(packet, ready);
+            return;
+        }
+        let Some(_) = self.next_sequence else {
+            self.deliver(packet, ready);
+            return;
+        };
+        let mut pending = Some(packet);
+        while let Some(packet) = pending {
+            let expected = self.next_sequence.expect("checked above");
+            let diff = Self::signed_diff(packet.header.sequence_number, expected);
+            if diff < 0 {
+                *late_dropped = late_dropped.saturating_add(1);
+                break;
+            }
+            if diff == 0 {
+                self.deliver(packet, ready);
+                self.drain_contiguous(ready);
+                break;
+            }
+            if self
+                .held
+                .iter()
+                .any(|held| held.header.sequence_number == packet.header.sequence_number)
+            {
+                *late_dropped = late_dropped.saturating_add(1);
+                break;
+            }
+            if diff as u16 > AUDIO_REORDER_MAX_GAP || self.held.len() >= AUDIO_REORDER_MAX_PACKETS {
+                if self.held.is_empty() {
+                    // Nothing to hold against: this is the new baseline. `observe_sequence`
+                    // sees the jump and treats it as a stream discontinuity or a long gap.
+                    self.deliver(packet, ready);
+                    break;
+                }
+                self.deliver_earliest_held(ready);
+                pending = Some(packet);
+                continue;
+            }
+            self.held.push(packet);
+            break;
+        }
+    }
+
+    fn flush_due(&mut self, now: Millis, ready: &mut Vec<BufferedAudioPacket>) {
+        loop {
+            let Some(expected) = self.next_sequence else {
+                return;
+            };
+            let Some(packet) = self.held.iter().min_by_key(|packet| {
+                Self::signed_diff(packet.header.sequence_number, expected).max(0)
+            }) else {
+                return;
+            };
+            if now < packet.received_at.saturating_add(AUDIO_REORDER_HOLD_MS) {
+                return;
+            }
+            self.deliver_earliest_held(ready);
+        }
+    }
 }
 
 struct PcmAudioState {
@@ -1309,6 +1580,10 @@ pub struct CallEngine {
     /// Subscription-only refreshes keep `allocated` true so established media remains live.
     allocate_pending: bool,
     allocated: bool,
+    /// Direct-call relay reconnect attempts inside the current window, so a relay that keeps
+    /// dropping cannot keep the call alive in a reconnect loop forever.
+    direct_reconnect_attempts: u8,
+    direct_reconnect_window_deadline: Millis,
     /// Whether the peer has picked up. The watchdog needs this AND [`Self::allocated`], in whichever
     /// order they arrive: inbound media cannot flow before the relay answers our allocate, so arming
     /// on the accept alone reports the allocation interval itself as lost reception.
@@ -1472,6 +1747,7 @@ impl CallEngine {
                     playout_cap: playout_bounds(OPUS_FRAME_SAMPS_60MS).1,
                     last_sequence: None,
                 }),
+                audio_reorder: AudioReorder::default(),
                 playout_deadline: NEVER,
             })
         } else {
@@ -1495,6 +1771,8 @@ impl CallEngine {
             allocate_deadline: 0,
             allocate_pending: false,
             allocated: false,
+            direct_reconnect_attempts: 0,
+            direct_reconnect_window_deadline: 0,
             peer_has_answered: false,
             answer_recv_keys_installed: false,
             media_connected_notified: false,
@@ -2658,6 +2936,45 @@ impl CallEngine {
         }
     }
 
+    /// A direct call lost its relay transport: ask the driver to dial the same relay again and
+    /// re-allocate on the fresh channel. Bounded to a few attempts per window so a relay that keeps
+    /// rejecting connections ends the call instead of looping.
+    pub(crate) fn request_direct_relay_reconnect(&mut self, now: Millis) -> bool {
+        const DIRECT_RELAY_RECONNECT_LIMIT: u8 = 3;
+        const DIRECT_RELAY_RECONNECT_WINDOW_MS: Millis = 30_000;
+        if !self.started || self.terminated || self.group.is_some() {
+            return false;
+        }
+        if now >= self.direct_reconnect_window_deadline {
+            self.direct_reconnect_attempts = 0;
+            self.direct_reconnect_window_deadline = now + DIRECT_RELAY_RECONNECT_WINDOW_MS;
+        }
+        if self.direct_reconnect_attempts >= DIRECT_RELAY_RECONNECT_LIMIT {
+            return false;
+        }
+        self.direct_reconnect_attempts += 1;
+        self.allocated = false;
+        self.allocate_pending = true;
+        // The reconnect itself must not eat the relay's allocation-response budget; it starts when
+        // `relay_reconnected` runs after the replacement channel is up.
+        self.allocate_deadline = NEVER;
+        let tx = self.tx_ids.next_tx_id();
+        self.allocate = Bytes::from(stun::build_wasm_stun_allocate_request(
+            &tx,
+            &self.relay_token,
+            &self.endpoint_xor,
+            &self.integrity_key,
+            &self.call_id,
+            &self.self_participant_id,
+        ));
+        self.allocate_transaction_id = Some(tx);
+        self.outbox
+            .push_back(Output::ReconnectRelay(self.relay_addr));
+        self.outbox
+            .push_back(Output::Transmit(self.allocate.clone()));
+        true
+    }
+
     /// Apply one input at time `now`.
     pub fn handle_input(&mut self, now: Millis, input: Input<'_>) {
         // Inert after a terminal failure: emit no further intents (the driver is tearing down).
@@ -2804,6 +3121,7 @@ impl CallEngine {
                 .push_back(Output::Event(CallEvent::RelayAllocateTimedOut));
             return;
         }
+        self.flush_audio_reorder(now);
         if self.started && now >= self.keepalive_deadline {
             // Re-send the same allocate (consent freshness) plus a fresh-id WA ping.
             self.outbox
@@ -3869,9 +4187,56 @@ impl CallEngine {
         self.on_audio_rtp(now, header, payload.to_vec(), payload.len());
     }
 
+    /// Hold a direct-call audio packet briefly so out-of-order arrivals decode in RTP sequence
+    /// order, then decode everything ready. Late duplicates are dropped and counted rather than
+    /// decoded after newer audio.
+    fn on_audio_rtp(
+        &mut self,
+        now: Millis,
+        header: crate::voip::rtp::RtpHeader,
+        payload: Vec<u8>,
+        payload_len: usize,
+    ) {
+        if self.media.is_none() {
+            return;
+        }
+        self.media_stats.rtp_received = self.media_stats.rtp_received.saturating_add(1);
+        let mut ready = Vec::new();
+        let mut late_dropped = 0u32;
+        if let Some(m) = self.media.as_mut() {
+            m.audio_reorder.push(
+                now,
+                header,
+                payload,
+                payload_len,
+                &mut ready,
+                &mut late_dropped,
+            );
+        }
+        if late_dropped != 0 {
+            self.media_stats.audio_rtp_late_dropped = self
+                .media_stats
+                .audio_rtp_late_dropped
+                .saturating_add(late_dropped);
+        }
+        for packet in ready {
+            self.decode_audio_rtp(now, packet.header, packet.payload, packet.payload_len);
+        }
+    }
+
+    fn flush_audio_reorder(&mut self, now: Millis) {
+        let mut ready = Vec::new();
+        if let Some(m) = self.media.as_mut() {
+            m.audio_reorder.flush_due(now, &mut ready);
+        }
+        for packet in ready {
+            self.decode_audio_rtp(now, packet.header, packet.payload, packet.payload_len);
+        }
+    }
+
     /// The audio receive path from an authenticated, decrypted RTP packet onwards: reception
     /// statistics, SFrame, and the decoder the packet's codec selects.
-    fn on_audio_rtp(
+    fn decode_audio_rtp(
         &mut self,
         now: Millis,
         header: crate::voip::rtp::RtpHeader,
@@ -3887,7 +4252,6 @@ impl CallEngine {
         let Some(m) = self.media.as_mut() else {
             return;
         };
-        self.media_stats.rtp_received = self.media_stats.rtp_received.saturating_add(1);
         // A renumbered stream restarts the timestamp sequence, so differences across the change are
         // not comparable and the probe's streak has to start over. Its decision does not: a peer
         // must not be able to reopen the codec question by changing its SSRC.

@@ -29,7 +29,7 @@ use crate::voip::h264::VideoFrame;
 use crate::voip::registry::force_send_call_event;
 use crate::voip::rtp::{RTP_PAYLOAD_TYPE_H264, VIDEO_MEDIA_FRAME_INFO_IDR, parse_rtp_header};
 use crate::voip::transport::{RelayTransport, RelayTransportEvent};
-use crate::voip_control::MediaCloseReason;
+use crate::voip_control::{MediaCloseReason, OutboundMediaDropReason};
 
 /// The control vocabulary (group controls, video controls, the rekey answer, and their mailboxes)
 /// moved to the neutral contract so the control plane names them without the engine. Re-exported so
@@ -149,6 +149,29 @@ impl SendBatch {
 struct DroppedMedia {
     video_access_units: u32,
     packets: u32,
+    reason: OutboundMediaDropReason,
+}
+
+impl DroppedMedia {
+    fn merge(&mut self, other: Self) {
+        self.video_access_units = self
+            .video_access_units
+            .saturating_add(other.video_access_units);
+        self.packets = self.packets.saturating_add(other.packets);
+        if drop_reason_rank(other.reason) > drop_reason_rank(self.reason) {
+            self.reason = other.reason;
+        }
+    }
+}
+
+/// A congestion signal outranks a local policy drop when one batch reports both.
+fn drop_reason_rank(reason: OutboundMediaDropReason) -> u8 {
+    match reason {
+        OutboundMediaDropReason::Policy => 0,
+        OutboundMediaDropReason::SendQueue => 1,
+        OutboundMediaDropReason::TransportBacklog => 2,
+        OutboundMediaDropReason::TransportQueue => 3,
+    }
 }
 
 type RelaySendFuture = Fuse<BoxFuture<'static, crate::voip::transport::RelayResult<()>>>;
@@ -192,6 +215,7 @@ fn cancel_in_flight_group_media(
     DroppedMedia {
         video_access_units: u32::from(kind == SendBatchKind::Video),
         packets: 1,
+        ..DroppedMedia::default()
     }
 }
 
@@ -301,14 +325,12 @@ fn apply_group_epoch_control(
                 |batch| batch.kind != SendBatchKind::Control,
             );
             let in_flight = cancel_in_flight_group_media(sending, true, false);
-            dropped.video_access_units = dropped
-                .video_access_units
-                .saturating_add(in_flight.video_access_units);
-            dropped.packets = dropped.packets.saturating_add(in_flight.packets);
+            dropped.merge(in_flight);
             if dropped.packets != 0 {
                 let _ = events.try_send(CallEvent::OutboundMediaDropped {
                     video_access_units: dropped.video_access_units,
                     packets: dropped.packets,
+                    reason: dropped.reason,
                 });
             }
         }
@@ -538,7 +560,10 @@ fn shed_to_cap(
     queue: &mut VecDeque<SendBatch>,
     awaiting_video_keyframe: &mut SendKeyframeGate,
 ) -> DroppedMedia {
-    let mut dropped = DroppedMedia::default();
+    let mut dropped = DroppedMedia {
+        reason: OutboundMediaDropReason::SendQueue,
+        ..DroppedMedia::default()
+    };
     loop {
         let bytes: usize = queue.iter().map(|batch| batch.bytes).sum();
         if queue.len() <= SEND_QUEUE_BATCH_CAP && bytes <= SEND_QUEUE_BYTE_CAP {
@@ -587,7 +612,10 @@ fn shed_video_for_congestion(
     queue: &mut VecDeque<SendBatch>,
     awaiting_video_keyframe: &mut SendKeyframeGate,
 ) -> DroppedMedia {
-    let mut dropped = DroppedMedia::default();
+    let mut dropped = DroppedMedia {
+        reason: OutboundMediaDropReason::TransportBacklog,
+        ..DroppedMedia::default()
+    };
     let mut dropped_video = false;
     queue.retain(|batch| {
         let shed = !batch.started && batch.kind.is_video();
@@ -646,6 +674,7 @@ fn queue_transmit(
         return DroppedMedia {
             video_access_units: 0,
             packets: 1,
+            ..DroppedMedia::default()
         };
     }
     if let Some(header) = parse_rtp_header(&data)
@@ -675,10 +704,7 @@ fn queue_transmit(
         );
     }
     let more = enqueue_batch(queue, awaiting_video_keyframe, SendBatch::packet(data));
-    dropped.video_access_units = dropped
-        .video_access_units
-        .saturating_add(more.video_access_units);
-    dropped.packets = dropped.packets.saturating_add(more.packets);
+    dropped.merge(more);
     dropped
 }
 
@@ -987,6 +1013,7 @@ async fn run_call_with_clock_and_wallclock(
                         let _ = channels.events.try_send(CallEvent::OutboundMediaDropped {
                             video_access_units: dropped.video_access_units,
                             packets: dropped.packets,
+                            reason: dropped.reason,
                         });
                     }
                 }
@@ -1060,6 +1087,7 @@ async fn run_call_with_clock_and_wallclock(
                             let _ = channels.events.try_send(CallEvent::OutboundMediaDropped {
                                 video_access_units: dropped.video_access_units,
                                 packets: dropped.packets,
+                                reason: dropped.reason,
                             });
                         }
                     }
@@ -1074,6 +1102,7 @@ async fn run_call_with_clock_and_wallclock(
                 let _ = channels.events.try_send(CallEvent::OutboundMediaDropped {
                     video_access_units: dropped.video_access_units,
                     packets: dropped.packets,
+                    reason: dropped.reason,
                 });
             }
         }
@@ -1087,6 +1116,7 @@ async fn run_call_with_clock_and_wallclock(
                 let _ = channels.events.try_send(CallEvent::OutboundMediaDropped {
                     video_access_units: 0,
                     packets,
+                    reason: OutboundMediaDropReason::Policy,
                 });
             }
         }
@@ -1152,6 +1182,10 @@ async fn run_call_with_clock_and_wallclock(
                 },
             };
             let Ok((replacement, replacement_events)) = reconnect_result else {
+                if !eng.is_group() && eng.request_direct_relay_reconnect(now_ms()) {
+                    log::debug!("voip: direct relay reconnect failed; retrying within budget");
+                    continue 'drive;
+                }
                 close_reason = MediaCloseReason::RelayDisconnected;
                 break 'drive;
             };
@@ -1336,6 +1370,13 @@ async fn run_call_with_clock_and_wallclock(
             res = &mut sending.future => {
                 sending.kind = None;
                 if let Err(error) = res {
+                    sending.fec_bytes = 0;
+                    if eng.request_direct_relay_reconnect(now_ms()) {
+                        log::debug!(
+                            "voip: relay send failed ({error}); reconnecting direct relay"
+                        );
+                        continue 'drive;
+                    }
                     close_reason = MediaCloseReason::SendFailed(error.to_string());
                     break 'drive;
                 }
@@ -1377,6 +1418,7 @@ async fn run_call_with_clock_and_wallclock(
                                 let _ = channels.events.try_send(CallEvent::OutboundMediaDropped {
                                     video_access_units: dropped.video_access_units,
                                     packets: dropped.packets,
+                                    reason: OutboundMediaDropReason::Policy,
                                 });
                             }
                         }
@@ -1423,6 +1465,7 @@ async fn run_call_with_clock_and_wallclock(
                                         CallEvent::OutboundMediaDropped {
                                             video_access_units: dropped.video_access_units,
                                             packets: dropped.packets,
+                                            reason: dropped.reason,
                                         },
                                     );
                                 }
@@ -1523,6 +1566,7 @@ async fn run_call_with_clock_and_wallclock(
                             let _ = channels.events.try_send(CallEvent::OutboundMediaDropped {
                                 video_access_units: dropped.video_access_units,
                                 packets: dropped.packets,
+                                reason: OutboundMediaDropReason::Policy,
                             });
                         }
                         drain_video_in = true;
@@ -1538,6 +1582,7 @@ async fn run_call_with_clock_and_wallclock(
                             let _ = channels.events.try_send(CallEvent::OutboundMediaDropped {
                                 video_access_units: dropped.video_access_units,
                                 packets: dropped.packets,
+                                reason: OutboundMediaDropReason::Policy,
                             });
                         }
                         drain_video_in = true;
@@ -1553,6 +1598,7 @@ async fn run_call_with_clock_and_wallclock(
                             let _ = channels.events.try_send(CallEvent::OutboundMediaDropped {
                                 video_access_units: dropped.video_access_units,
                                 packets: dropped.packets,
+                                reason: OutboundMediaDropReason::Policy,
                             });
                         }
                         // Keep queued legacy AUs: this control is used only while replacing one
@@ -1613,7 +1659,27 @@ async fn run_call_with_clock_and_wallclock(
                 }
                 // The channel is already open by the time we run; Connected is a redundant confirm.
                 Ok(RelayTransportEvent::Connected) => {}
+                Ok(RelayTransportEvent::OutboundDropped(packets)) => {
+                    let _ = channels.events.try_send(CallEvent::OutboundMediaDropped {
+                        video_access_units: 0,
+                        packets,
+                        reason: OutboundMediaDropReason::TransportQueue,
+                    });
+                    let now = now_ms();
+                    if let Some(at) = eng.poll_timeout()
+                        && at != engine::NEVER
+                        && now >= at
+                    {
+                        eng.handle_input(now, Input::Timeout);
+                    }
+                }
                 Ok(RelayTransportEvent::Disconnected(reason)) => {
+                    if eng.request_direct_relay_reconnect(now_ms()) {
+                        log::info!(
+                            "voip: relay channel closed ({reason:?}); reconnecting direct relay"
+                        );
+                        continue 'drive;
+                    }
                     log::warn!("voip: relay channel closed: {reason:?}");
                     close_reason = MediaCloseReason::RelayDisconnected;
                     break 'drive;
@@ -2550,6 +2616,114 @@ mod tests {
             })
             .expect("configure group");
         engine
+    }
+
+    #[test]
+    fn direct_relay_disconnect_reconnects_and_reallocates() {
+        let rt: Arc<dyn Runtime> = Arc::new(PendingSleepRuntime);
+        let replacement = Arc::new(RecordingTransport::default());
+        let (replacement_tx, replacement_rx) = async_channel::unbounded();
+        replacement_tx
+            .try_send(RelayTransportEvent::Disconnected(
+                RelayDisconnectReason::Closed,
+            ))
+            .unwrap();
+        let transport = Arc::new(ReconnectTransport {
+            sent: Mutex::new(Vec::new()),
+            reconnects: Mutex::new(Vec::new()),
+            replacement: Mutex::new(Some((
+                replacement.clone() as Arc<dyn RelayTransport>,
+                replacement_rx,
+            ))),
+        });
+        let (initial_tx, initial_rx) = async_channel::unbounded();
+        initial_tx
+            .try_send(RelayTransportEvent::Disconnected(
+                RelayDisconnectReason::Closed,
+            ))
+            .unwrap();
+        let (_mic_tx, mic_rx) = async_channel::unbounded::<Vec<i16>>();
+        let (spk_tx, _spk_rx) = async_channel::unbounded();
+        let (ev_tx, _ev_rx) = async_channel::unbounded();
+        let channels = test_channels(mic_rx, spk_tx, ev_tx);
+        let engine =
+            CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
+
+        let reason = futures::executor::block_on(run_call(
+            rt,
+            transport.clone() as Arc<dyn RelayTransport>,
+            initial_rx,
+            channels,
+            engine,
+        ));
+
+        assert_eq!(reason, MediaCloseReason::RelayDisconnected);
+        assert_eq!(
+            *transport.reconnects.lock().unwrap(),
+            ["203.0.113.7:3478".parse().unwrap()],
+            "the first disconnect redials the call's relay endpoint"
+        );
+        assert!(
+            replacement
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|packet| stun::stun_message_type(packet) == Some(stun::MSG_ALLOCATE_REQUEST)),
+            "the replacement transport must carry the fresh allocate"
+        );
+    }
+
+    #[test]
+    fn direct_relay_send_failure_triggers_reconnect() {
+        let rt: Arc<dyn Runtime> = Arc::new(PendingSleepRuntime);
+        let transport = Arc::new(ReconnectTransport {
+            sent: Mutex::new(Vec::new()),
+            reconnects: Mutex::new(Vec::new()),
+            replacement: Mutex::new(None),
+        });
+        // A send that fails is a transport loss too: the driver redials before giving up.
+        struct FailingSend(Arc<ReconnectTransport>);
+        #[async_trait]
+        impl RelayTransport for FailingSend {
+            async fn send(&self, _data: Bytes) -> crate::voip::transport::RelayResult<()> {
+                Err(crate::voip::transport::RelayTransportError::adapter(
+                    std::io::Error::other("socket closed"),
+                ))
+            }
+            async fn disconnect(&self) {}
+            async fn reconnect(
+                &self,
+                endpoint: std::net::SocketAddr,
+            ) -> crate::voip::transport::RelayResult<(
+                Arc<dyn RelayTransport>,
+                async_channel::Receiver<RelayTransportEvent>,
+            )> {
+                RelayTransport::reconnect(&*self.0, endpoint).await
+            }
+        }
+        let mut cfg = config();
+        cfg.enable_media = false;
+        let engine = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).expect("engine");
+        let sending = Arc::new(FailingSend(Arc::clone(&transport)));
+        let (_initial_tx, initial_rx) = async_channel::unbounded();
+        let (_mic_tx, mic_rx) = async_channel::unbounded::<Vec<i16>>();
+        let (spk_tx, _spk_rx) = async_channel::unbounded();
+        let (ev_tx, _ev_rx) = async_channel::unbounded();
+        let channels = test_channels(mic_rx, spk_tx, ev_tx);
+        let reason = futures::executor::block_on(run_call(
+            rt,
+            sending as Arc<dyn RelayTransport>,
+            initial_rx,
+            channels,
+            engine,
+        ));
+        assert_eq!(reason, MediaCloseReason::RelayDisconnected);
+        assert_eq!(
+            transport.reconnects.lock().unwrap().len(),
+            3,
+            "a failing send reconnects within the same bounded budget"
+        );
     }
 
     #[test]

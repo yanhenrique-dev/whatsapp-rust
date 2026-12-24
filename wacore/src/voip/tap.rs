@@ -201,6 +201,7 @@ async fn tap_forward(
                         classify_relay_packet(d) == RelayPacketKind::Stun
                     }
                     RelayTransportEvent::Connected
+                    | RelayTransportEvent::OutboundDropped(_)
                     | RelayTransportEvent::InboundDropped(_)
                     | RelayTransportEvent::Disconnected(_) => true,
                 };
