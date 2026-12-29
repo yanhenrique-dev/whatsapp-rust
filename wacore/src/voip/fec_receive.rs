@@ -16,10 +16,15 @@ use std::collections::VecDeque;
 use super::fec::{FecHeader, recover_packet};
 use super::rtp::{RTP_PAYLOAD_TYPE_H264, rtp_header_byte_length};
 
-/// Maximum wait behind a gap, counted from each packet's arrival. This is a local latency
+/// Base wait behind a gap, counted from each packet's arrival. This is a local latency
 /// policy, not a verified WhatsApp Web timeout. It permits reordered originals to fill a gap even
 /// before any FEC repair has been seen. Repair spans can also cross picture boundaries.
 pub(crate) const HOLD_MS: u64 = 100;
+/// Upper bound for the adaptive hold, reached while a path is delivering packets or repairs
+/// behind a gap late. The hold only applies while a gap is pending; a clean stream never waits.
+pub(crate) const HOLD_MAX_MS: u64 = 300;
+/// How much a late original or late repair extends the hold for the next gap.
+const HOLD_STEP_MS: u64 = 50;
 /// Packets held behind gaps at most, so a burst cannot grow the hold without bound.
 const HOLD_MAX: usize = 128;
 /// Packets kept for rebuilding: well past the widest span a repair packet's mask names.
@@ -89,6 +94,8 @@ pub struct InboundFec {
     recent: VecDeque<(u16, Vec<u8>)>,
     /// Repair packets still short of a packet, with when each arrived.
     pending: VecDeque<(u64, Vec<u8>)>,
+    /// Current gap hold in milliseconds; zero means the default [`HOLD_MS`].
+    hold_ms: u64,
     stats: InboundFecStats,
 }
 
@@ -117,6 +124,21 @@ impl InboundFec {
         std::mem::take(&mut self.stats)
     }
 
+    /// Current hold used before a gap is abandoned.
+    fn hold(&self) -> u64 {
+        if self.hold_ms == 0 {
+            HOLD_MS
+        } else {
+            self.hold_ms
+        }
+    }
+
+    /// Extend the hold after evidence that this path delivers reordered data later than the
+    /// current hold allows. Bounded by [`HOLD_MAX_MS`] and only paid while a gap is open.
+    fn raise_hold(&mut self) {
+        self.hold_ms = self.hold().saturating_add(HOLD_STEP_MS).min(HOLD_MAX_MS);
+    }
+
     /// When the oldest held packet's hold runs out, if one is held: [`Self::poll`] is due then.
     #[must_use]
     pub fn deadline(&self) -> Option<u64> {
@@ -124,7 +146,7 @@ impl InboundFec {
             .iter()
             .map(|held| held.since)
             .min()
-            .map(|since| since.saturating_add(HOLD_MS))
+            .map(|since| since.saturating_add(self.hold()))
     }
 
     /// Give up on gaps whose hold ran out though nothing arrived since. Returns the packets
@@ -207,6 +229,7 @@ impl InboundFec {
         rebuilt: bool,
         ready: &mut Vec<Released>,
     ) {
+        let seen_before = self.recent.iter().any(|(kept, _)| *kept == sequence);
         self.remember(sequence, &packet);
         let Some(expected) = self.expected else {
             self.expected = Some(sequence.wrapping_add(1));
@@ -219,7 +242,11 @@ impl InboundFec {
             self.expected = Some(sequence.wrapping_add(1));
             self.drain(ready);
         } else if ahead < 0 {
-            // Kept above for parity checks; reassembly has moved past it.
+            // Kept above for parity checks; reassembly has moved past it. A first sight of an
+            // original after its gap was skipped says the hold was too short for this path.
+            if !seen_before && !rebuilt {
+                self.raise_hold();
+            }
             self.stats.packets_late = self.stats.packets_late.saturating_add(1);
         } else if ahead >= RESTART_JUMP {
             // The stream restarted rather than paused: nothing is worth waiting for, but the
@@ -306,6 +333,7 @@ impl InboundFec {
                 let lost = *lost;
                 if !wanted(lost) {
                     self.stats.repairs_late = self.stats.repairs_late.saturating_add(1);
+                    self.raise_hold();
                     return Attempt::Done;
                 }
                 let rebuilt = recover_packet(payload, &group)
@@ -402,7 +430,7 @@ impl InboundFec {
         while self
             .pending
             .front()
-            .is_some_and(|(since, _)| now.saturating_sub(*since) >= HOLD_MS)
+            .is_some_and(|(since, _)| now.saturating_sub(*since) >= self.hold())
         {
             self.pending.pop_front();
             self.stats.repairs_insufficient = self.stats.repairs_insufficient.saturating_add(1);
@@ -661,6 +689,47 @@ mod tests {
         assert_eq!(fec.pending.len(), PENDING_MAX);
         assert_eq!(fec.pending.front().unwrap().1, repairs[1]);
         assert_eq!(fec.take_stats().repairs_insufficient, 1);
+    }
+
+    #[test]
+    fn a_late_original_extends_the_hold_for_the_next_gap_within_the_cap() {
+        let mut fec = InboundFec::default();
+        fec.arrive(0, 10, packet(10, &[1]));
+        assert!(fec.arrive(5, 12, packet(12, &[3])).is_empty());
+        assert_eq!(
+            sequences(&fec.arrive(5 + HOLD_MS, 13, packet(13, &[4]))),
+            vec![12, 13]
+        );
+        assert_eq!(fec.hold(), HOLD_MS);
+        // The original of the skipped gap shows up late: remember to wait longer next time.
+        assert!(fec.arrive(5 + HOLD_MS + 1, 11, packet(11, &[2])).is_empty());
+        let extended = HOLD_MS + HOLD_STEP_MS;
+        assert_eq!(fec.hold(), extended);
+
+        assert!(fec.arrive(600, 15, packet(15, &[6])).is_empty());
+        assert_eq!(fec.deadline(), Some(600 + extended));
+        assert!(fec.poll(600 + HOLD_MS).is_empty());
+        assert_eq!(sequences(&fec.poll(600 + extended)), vec![15]);
+    }
+
+    #[test]
+    fn a_late_repair_and_repeated_lateness_stay_within_the_hold_cap() {
+        let packets: Vec<_> = (100..103).map(|s| packet(s, &[s as u8, 5])).collect();
+        let mut fec = InboundFec::default();
+        fec.arrive(0, 100, packets[0].clone());
+        assert!(fec.arrive(1, 102, packets[2].clone()).is_empty());
+        assert_eq!(sequences(&fec.poll(1 + HOLD_MS)), vec![102]);
+        // The repair for the skipped gap arrives late and raises the hold.
+        assert!(
+            fec.repair(1 + HOLD_MS + 1, SSRC, &repair_of(&packets))
+                .is_empty()
+        );
+        assert_eq!(fec.hold(), HOLD_MS + HOLD_STEP_MS);
+        assert_eq!(fec.take_stats().repairs_late, 1);
+        for _ in 0..32 {
+            fec.raise_hold();
+        }
+        assert_eq!(fec.hold(), HOLD_MAX_MS);
     }
 
     #[test]
