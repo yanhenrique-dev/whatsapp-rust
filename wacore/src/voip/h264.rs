@@ -220,6 +220,12 @@ pub fn au_has_idr(au: &[u8]) -> bool {
     split_annexb(au).any(|nal| nal_unit_type(nal) == NAL_TYPE_IDR)
 }
 
+/// True when the AU carries a coded picture slice (VCL NAL types 1 through 5). Parameter-set-only
+/// AUs carry metadata and no picture to display.
+pub fn au_has_vcl(au: &[u8]) -> bool {
+    split_annexb(au).any(|nal| matches!(nal_unit_type(nal), 1..=5))
+}
+
 /// Capacity a [`PacketizedAu`] keeps between frames. A 1080p keyframe packs into tens of KB,
 /// so this holds an ordinary stream's working set without ever reallocating; an access unit
 /// may be up to [`H264_MAX_AU_BYTES`] (4 MiB), and since the send path keeps one buffer for

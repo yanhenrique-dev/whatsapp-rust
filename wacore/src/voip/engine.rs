@@ -29,7 +29,7 @@ use super::group_media::{
     GroupAudioRejectInternal, GroupEpochApply, GroupMediaError, GroupMediaRegistry,
     GroupMediaStream, GroupRosterApply, group_device_is_local,
 };
-use super::h264::{VideoFrame, au_has_idr, au_is_keyframe};
+use super::h264::{VideoFrame, au_has_idr, au_has_vcl, au_is_keyframe};
 use super::media_stats::{AudioHealthAlarm, AudioHealthWatch, CODEC_FLAP_LIMIT, CallMediaStats};
 // Re-exported for the engine's tests and for callers that name the silence reason from this module;
 // the type itself lives in the neutral contract.
@@ -1131,6 +1131,10 @@ struct VideoPlaneState {
     peer_keyframe_pending: Option<(u32, Millis)>,
     /// A keyframe from the AU containing this gap is not proof of recovery.
     inbound_gap_timestamp: Option<u32>,
+    /// An unrepaired video gap tainted the decoder's reference chain. Dependent pictures are
+    /// withheld from the sink until a clean IDR restarts it, so consumers never paint concealment
+    /// artefacts as if they were received video.
+    discontinuous: bool,
     /// Our latest video packets as they went on the wire, for the peer's NACKs.
     sent: SentVideoHistory,
 }
@@ -1272,6 +1276,17 @@ impl VideoPlaneState {
         self.inbound_expected = None;
         self.peer_keyframe_pending = None;
         self.inbound_gap_timestamp = None;
+        self.discontinuous = false;
+    }
+
+    /// A broken reference chain withholds dependent pictures until the peer sends a clean IDR.
+    fn note_reassembly_loss(&mut self, stats: &VideoReassemblyStats) {
+        if stats.fec.gaps_skipped > 0
+            || stats.depacketizer.fu_dropped_sequence_gap > 0
+            || stats.ssrc_switch_partial_dropped > 0
+        {
+            self.discontinuous = true;
+        }
     }
 
     /// How many of the peer's video packets are missing before this one, which authenticated on
@@ -1325,13 +1340,23 @@ fn play_out_video(
     for (timestamp, au, orientation) in completed {
         let keyframe = au_is_keyframe(&au);
         // Parameter sets are sync metadata, not a repaired picture.
+        let idr = au_has_idr(&au);
         if keyframe
-            && au_has_idr(&au)
+            && idr
             && v.inbound_gap_timestamp
                 .is_none_or(|gap| (timestamp.wrapping_sub(gap) as i32) > 0)
         {
             v.peer_keyframe_pending = None;
             v.inbound_gap_timestamp = None;
+        }
+        if v.discontinuous {
+            if idr {
+                v.discontinuous = false;
+            } else if au_has_vcl(&au) {
+                // A picture that references the broken chain would make a consumer's decoder
+                // conceal missing pixels and paint them as received video.
+                continue;
+            }
         }
         outbox.push_back(Output::VideoPlayout(VideoFrame {
             data: au,
@@ -1482,6 +1507,7 @@ fn make_video_plane(
         inbound_expected: None,
         peer_keyframe_pending: None,
         inbound_gap_timestamp: None,
+        discontinuous: false,
         sent: SentVideoHistory::default(),
     })
 }
@@ -2452,6 +2478,7 @@ impl CallEngine {
                 v.inbound_expected = None;
                 v.peer_keyframe_pending = None;
                 v.inbound_gap_timestamp = None;
+                v.discontinuous = false;
             }
             if !rekeyed {
                 return false;
@@ -3922,7 +3949,9 @@ impl CallEngine {
             let received = match m.video.as_mut() {
                 Some(v) if v.active => match v.pipe.unprotect_video_packet_held(pkt, now) {
                     Ok((header, completed, audio, received_payload_len)) => {
-                        reassembly = Some(v.pipe.take_reassembly_stats());
+                        let stats = v.pipe.take_reassembly_stats();
+                        v.note_reassembly_loss(&stats);
+                        reassembly = Some(stats);
                         if v.pipe.inbound_ssrc() == Some(header.ssrc) {
                             v.reception.observe(
                                 header.ssrc,
@@ -4065,6 +4094,8 @@ impl CallEngine {
                             if accepted {
                                 v.reception.count_payload(media_ssrc, payload_bytes, now);
                             }
+                            let stats = v.pipe.take_reassembly_stats();
+                            v.note_reassembly_loss(&stats);
                             fold_recovered_video(v, &mut self.media_stats);
                             play_out_video(
                                 &mut self.outbox,
@@ -4072,7 +4103,7 @@ impl CallEngine {
                                 completed,
                                 self.peer_video_orientation,
                             );
-                            repaired = Some(v.pipe.take_reassembly_stats());
+                            repaired = Some(stats);
                         } else if let Some(media_ssrc) = v.reception.ssrc()
                             && crate::voip::fec::FecHeader::parse(&payload)
                                 .is_some_and(|(header, _)| header.protected_ssrc == media_ssrc)
@@ -4179,8 +4210,9 @@ impl CallEngine {
         }
         let completed = v.pipe.poll_video_hold(now);
         fold_recovered_video(v, &mut self.media_stats);
-        play_out_video(&mut self.outbox, v, completed, self.peer_video_orientation);
         let reassembly = v.pipe.take_reassembly_stats();
+        v.note_reassembly_loss(&reassembly);
+        play_out_video(&mut self.outbox, v, completed, self.peer_video_orientation);
         fold_video_reassembly(&mut self.media_stats, &reassembly);
         self.play_recovered_audio(now, None);
         if reassembly.fec.gaps_skipped > 0 {
@@ -12739,12 +12771,71 @@ mod tests {
         assert!(eng.poll_timeout().is_some_and(|at| at <= 300 + HOLD_MS));
         eng.handle_input(300 + HOLD_MS, Input::Timeout);
         let (outputs, _) = drain(&mut eng);
-        assert!(outputs.iter().any(|o| matches!(o, Output::VideoPlayout(_))));
+        assert!(
+            !outputs.iter().any(|o| matches!(o, Output::VideoPlayout(_))),
+            "a delta after a skipped gap is withheld until a clean IDR"
+        );
         let stats = eng.media_stats();
         assert_eq!(
             (stats.video_gaps_skipped, stats.peer_keyframe_requests),
             (1, 1)
         );
+        for packet in peer.protect_video(&video_au(100)) {
+            eng.handle_input(300 + HOLD_MS + 10, Input::RelayPacket(&packet));
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, Output::VideoPlayout(frame) if frame.keyframe))
+        );
+    }
+
+    #[test]
+    fn fec_recovery_does_not_gate_the_rebuilt_picture() {
+        let (mut eng, mut peer) = video_engine_with_inbound_stream();
+        let _ = drain(&mut eng);
+        peer.configure_fec(
+            0x0bad_f00d,
+            VideoFecConfig::builder()
+                .clean_group(2)
+                .lossy_group(2)
+                .clean_interleave(1)
+                .lossy_interleave(1)
+                .build(),
+        );
+        let mut packets = peer.protect_video(&video_delta_au(4000));
+        assert!(
+            packets
+                .iter()
+                .any(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC)
+        );
+        let lost = packets
+            .iter()
+            .enumerate()
+            .filter(|(_, packet)| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_H264)
+            .nth(1)
+            .map(|(index, _)| index)
+            .expect("a second video packet to lose");
+        let repair = packets
+            .iter()
+            .position(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC)
+            .expect("a repair packet");
+        assert!(repair > lost, "the repair follows the span it protects");
+        packets.remove(lost);
+        for packet in &packets {
+            eng.handle_input(200, Input::RelayPacket(packet));
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert!(
+            outputs
+                .iter()
+                .any(|out| matches!(out, Output::VideoPlayout(_))),
+            "a perfectly rebuilt picture reaches the sink without waiting for an IDR"
+        );
+        let stats = eng.media_stats();
+        assert!(stats.video_fec_recovered >= 1);
+        assert_eq!(stats.video_gaps_skipped, 0);
     }
 
     #[test]
