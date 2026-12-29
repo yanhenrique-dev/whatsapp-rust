@@ -966,6 +966,7 @@ pub mod log_capture {
         "whatsapp_rust::message::receive",
         "whatsapp_rust::send",
         "whatsapp_rust::retry",
+        "whatsapp_rust::voip::call_ingress",
         "whatsapp_rust::handlers::notification::device",
         "whatsapp_rust::handlers::ib",
     ];

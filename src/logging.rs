@@ -517,4 +517,59 @@ mod tests {
             assert_eq!(sample.allocations, 0, "{sample:?}");
         });
     }
+    #[tokio::test]
+    async fn protocol_diagnostics_keep_fixed_reason_codes_without_private_identifiers() {
+        if log_capture::delegated_to_child(
+            "logging::tests::protocol_diagnostics_keep_fixed_reason_codes_without_private_identifiers",
+        ) {
+            return;
+        }
+        let capture = log_capture::session();
+        let client = crate::test_utils::create_test_client().await;
+        let private_number = "12025550111";
+        let private_jid = format!("{private_number}@s.whatsapp.net");
+
+        #[cfg(feature = "voip-control")]
+        {
+            let call_node = NodeBuilder::new("call")
+                .attr("from", private_jid.as_str())
+                .attr("id", "SYNTHETIC-CALL-ID")
+                .children([NodeBuilder::new("offer").attr("call-id", "CALL-1").build()])
+                .build();
+            let host: std::sync::Arc<dyn crate::voip::direct::DirectCallHost> = client.clone();
+            let _ = crate::voip::call_ingress::ingest_stanza(host, &call_node.as_node_ref(), false)
+                .await;
+            let records = capture.records_for("whatsapp_rust::voip::call_ingress");
+            assert!(
+                records
+                    .iter()
+                    .any(|(_, message)| message.contains("reason=call_ingress_parse_stanza")),
+                "missing parse-stanza reason code: {records:?}"
+            );
+            for (_, message) in records {
+                assert!(!message.contains(private_number), "{message}");
+                assert!(!message.contains('@'), "{message}");
+            }
+        }
+
+        let stream_node = NodeBuilder::new("stream:error")
+            .attr("from", private_jid.as_str())
+            .attr("id", "SYNTHETIC-STREAM-ID")
+            .children([NodeBuilder::new("synthetic-secret-tag")
+                .attr("reason", private_number)
+                .build()])
+            .build();
+        client.handle_stream_error(&stream_node.as_node_ref()).await;
+        let records = capture.records_for("whatsapp_rust::client::node_io");
+        assert!(
+            records
+                .iter()
+                .any(|(_, message)| message.contains("reason=node_io_unknown_stream_error")),
+            "missing unknown-stream-error reason code: {records:?}"
+        );
+        for (_, message) in records {
+            assert!(!message.contains(private_number), "{message}");
+            assert!(!message.contains('@'), "{message}");
+        }
+    }
 }

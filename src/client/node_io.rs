@@ -270,7 +270,7 @@ impl Client {
                     futures::future::Either::Left((permit, _)) => permit,
                     futures::future::Either::Right(((), _)) => {
                         warn!(
-                            "Message-processing permit not acquired after {PERMIT_WAIT_WARN:?} (drain_active={}); a stanza worker or drain flush may be stalled",
+                            "Message-processing permit not acquired after {PERMIT_WAIT_WARN:?} (drain_active={}); a stanza worker or drain flush may be stalled; reason=node_io_message_permit_wait",
                             self.inbound_commit_batch.is_active()
                         );
                         acquire.await
@@ -445,7 +445,7 @@ impl Client {
                                             info!("Connection closed by server ({reason}); reconnecting.");
                                             return Ok(ReadLoopExit::ServerRecycle(reason));
                                         }
-                                        warn!("Transport disconnected: {reason}; reconnecting.");
+                                        warn!("Transport disconnected: {reason}; reconnecting. reason=node_io_transport_disconnected");
                                         return Err(ReadLoopError::Transport(reason));
                                     } else {
                                         debug!("Transport disconnected as expected: {reason}");
@@ -458,7 +458,7 @@ impl Client {
                                 // matching the conservative `Unknown` rule in is_clean_shutdown.
                                 Err(_) => {
                                     if !self.expected_session_disconnect(Ordering::Relaxed) {
-                                        warn!("Transport event channel closed; reconnecting.");
+                                        warn!("Transport event channel closed; reconnecting. reason=node_io_transport_channel_closed");
                                         return Err(ReadLoopError::ChannelClosed);
                                     } else {
                                         return Ok(ReadLoopExit::Expected);
@@ -549,7 +549,7 @@ impl Client {
                     if *consecutive_decrypt_failures >= MAX_CONSECUTIVE_DECRYPT_FAILURES {
                         log::error!(
                             target: "Client/Recv",
-                            "{} consecutive frames failed AEAD decryption; recycling the connection",
+                            "{} consecutive frames failed AEAD decryption; recycling the connection; reason=node_io_decrypt_desync",
                             consecutive_decrypt_failures,
                         );
                         self.stats.record_recv_batch_authenticated_with(
@@ -614,8 +614,8 @@ impl Client {
     ) -> DecryptOutcome {
         let decrypted_payload = match noise_socket.decrypt_frame(encrypted_frame) {
             Ok(p) => p,
-            Err(e) => {
-                log::error!("Failed to decrypt frame: {e}");
+            Err(_e) => {
+                log::error!("Failed to decrypt frame; reason=node_io_decrypt_frame");
                 return DecryptOutcome::Failed;
             }
         };
@@ -632,15 +632,15 @@ impl Client {
                 Ok(FrameRoute::Inflated(node_bytes)) => {
                     return match wacore_binary::OwnedNodeRef::new(node_bytes) {
                         Ok(owned) => DecryptOutcome::Node(owned),
-                        Err(e) => {
-                            log::warn!(target: "Client/Recv", "Failed to unmarshal node: {e}");
+                        Err(_e) => {
+                            log::warn!(target: "Client/Recv", "Failed to unmarshal node; reason=node_io_unmarshal_node");
                             DecryptOutcome::Dropped
                         }
                     };
                 }
                 Ok(FrameRoute::Untouched) => {}
-                Err(e) => {
-                    log::warn!(target: "Client/Recv", "Failed to decode frame: {e}");
+                Err(_e) => {
+                    log::warn!(target: "Client/Recv", "Failed to decode frame; reason=node_io_decode_frame");
                     return DecryptOutcome::Dropped;
                 }
             }
@@ -648,16 +648,16 @@ impl Client {
 
         let buffer = match wacore_binary::util::unpack_bytes(decrypted_payload) {
             Ok(data) => data,
-            Err(e) => {
-                log::warn!(target: "Client/Recv", "Failed to decompress frame: {e}");
+            Err(_e) => {
+                log::warn!(target: "Client/Recv", "Failed to decompress frame; reason=node_io_decompress_frame");
                 return DecryptOutcome::Dropped;
             }
         };
 
         match wacore_binary::OwnedNodeRef::new(buffer) {
             Ok(owned) => DecryptOutcome::Node(owned),
-            Err(e) => {
-                log::warn!(target: "Client/Recv", "Failed to unmarshal node: {e}");
+            Err(_e) => {
+                log::warn!(target: "Client/Recv", "Failed to unmarshal node; reason=node_io_unmarshal_node");
                 DecryptOutcome::Dropped
             }
         }
@@ -788,7 +788,6 @@ impl Client {
         enqueue_group: bool,
     ) {
         let generation = self.connection_generation.load(Ordering::Acquire);
-        use crate::logging::StanzaSummary;
         let nr = node.get();
         // Classified once; every gate below dispatches on the enum instead of
         // re-comparing the tag string.
@@ -1003,7 +1002,7 @@ impl Client {
                 ResponseWaiter::Iq(sender) => {
                     subsystem::on_response(self, nr);
                     if sender.send(Arc::clone(&node)).is_err() {
-                        warn!(target: "Client/IQ", "Failed to send IQ response to waiter. Receiver was likely dropped.");
+                        warn!(target: "Client/IQ", "Failed to send IQ response to waiter. Receiver was likely dropped. reason=node_io_iq_waiter_unavailable");
                     }
                 }
                 // A response the frame path did not stream (an error stanza,
@@ -1015,7 +1014,7 @@ impl Client {
                 ResponseWaiter::Phash(_)
                 | ResponseWaiter::GroupPhash(_, _)
                 | ResponseWaiter::StatusSkdm(_) => {
-                    warn!(target: "Client/IQ", "IQ id collided with a pending ack waiter; dropping it");
+                    warn!(target: "Client/IQ", "IQ id collided with a pending ack waiter; dropping it; reason=node_io_iq_response_id_collision");
                 }
             }
             return;
@@ -1053,7 +1052,6 @@ impl Client {
         generation: u64,
         offline: &mut Option<offline_resume::OfflinePendingGuard>,
     ) {
-        use crate::logging::StanzaSummary;
         let nr = node.get();
         let mut cancelled = false;
 
@@ -1198,10 +1196,7 @@ impl Client {
                     None => false,
                 };
                 if !handled {
-                    warn!(
-                        "Received unknown top-level node: {}",
-                        StanzaSummary::from(node.get())
-                    );
+                    warn!("Received unknown top-level node; reason=node_io_unknown_top_level_node");
                     // The nack is this stanza's acknowledgement.
                     cancelled |= self.nack_unrecognized_stanza(node.get());
                 }
@@ -1373,7 +1368,7 @@ impl Client {
             if let Err(e) = self.send_ack_for(node.borrow().get(), Some(shutdown)).await
                 && !e.is_transport_unavailable()
             {
-                warn!("Failed to send ack: {e:?}");
+                warn!("Failed to send ack; reason=node_io_ack_send");
             }
             return;
         }
@@ -1382,8 +1377,8 @@ impl Client {
             AckParticipantPolicy::OmitReceiptDestinationDuplicate,
         ) {
             Ok(bytes) => bytes,
-            Err(e) => {
-                warn!("Failed to encode ack: {e}");
+            Err(_e) => {
+                warn!("Failed to encode ack; reason=node_io_ack_encode");
                 return;
             }
         };
@@ -1410,7 +1405,9 @@ impl Client {
             return;
         }
         let Some(lease) = lease else {
-            warn!("Transport ACK byte budget exhausted; recycling connection");
+            warn!(
+                "Transport ACK byte budget exhausted; recycling connection; reason=node_io_ack_budget_exhausted"
+            );
             self.drain_overloaded_inbound(shutdown);
             return;
         };
@@ -1421,7 +1418,9 @@ impl Client {
             shutdown: shutdown.clone(),
             offline,
         })) {
-            warn!("Transport ACK queue exhausted; recycling connection");
+            warn!(
+                "Transport ACK queue exhausted; recycling connection; reason=node_io_ack_queue_exhausted"
+            );
             self.drain_overloaded_inbound(shutdown);
             // A rejected ACK can release a parked pull when its guard drops.
             drop(rejected);
@@ -1527,13 +1526,13 @@ impl Client {
                                 if let Err(e) = result
                                     && !e.is_transport_unavailable()
                                 {
-                                    warn!("Failed to send ack: {e:?}");
+                                    warn!("Failed to send ack; reason=node_io_ack_send");
                                 }
                             }
                         }
                         Err(e) => {
                             if !matches!(e, ClientError::NotConnected) {
-                                warn!("Failed to send ack burst: {e:?}");
+                                warn!("Failed to send ack burst; reason=node_io_ack_burst_send");
                             }
                         }
                     }
@@ -1595,8 +1594,8 @@ impl Client {
             .encode_ack_from_snapshot(node, AckParticipantPolicy::OmitReceiptDestinationDuplicate)
         {
             Ok(buf) => buf,
-            Err(e) => {
-                log::warn!("Failed to encode ack: {e}");
+            Err(_e) => {
+                log::warn!("Failed to encode ack; reason=node_io_ack_encode");
                 return Ok(());
             }
         };
@@ -1645,10 +1644,14 @@ impl Client {
                 if let Err(e) = self.send_raw_bytes(buf).await
                     && !e.is_transport_unavailable()
                 {
-                    log::warn!("Failed to send transport ack for undecryptable message: {e:?}");
+                    log::warn!(
+                        "Failed to send transport ack for undecryptable message; reason=node_io_transport_ack_send"
+                    );
                 }
             }
-            Err(e) => log::warn!("Failed to encode transport ack: {e}"),
+            Err(_) => {
+                log::warn!("Failed to encode transport ack; reason=node_io_transport_ack_encode")
+            }
         }
     }
 
@@ -1674,8 +1677,8 @@ impl Client {
     ) {
         let buf = match self.encode_ack_from_snapshot(node, AckParticipantPolicy::Preserve) {
             Ok(buf) => buf,
-            Err(e) => {
-                log::warn!("Failed to encode node transport ack: {e}");
+            Err(_e) => {
+                log::warn!("Failed to encode node transport ack; reason=node_io_node_ack_encode");
                 return;
             }
         };
@@ -1684,7 +1687,7 @@ impl Client {
             if let Err(e) = client.send_raw_bytes(buf).await
                 && !e.is_transport_unavailable()
             {
-                log::warn!("Failed to send node transport ack: {e:?}");
+                log::warn!("Failed to send node transport ack; reason=node_io_node_ack_send");
             }
         });
     }
@@ -1760,12 +1763,16 @@ impl Client {
             Some(lid_value) => match lid_value.to_jid() {
                 Some(lid) => Some(lid),
                 None => {
-                    warn!("Failed to parse LID from success stanza: {lid_value}");
+                    warn!(
+                        "Failed to parse LID from success stanza; reason=node_io_success_lid_parse"
+                    );
                     None
                 }
             },
             None => {
-                warn!("LID not found in <success> stanza. Group messaging may fail.");
+                warn!(
+                    "LID not found in <success> stanza. Group messaging may fail. reason=node_io_success_lid_missing"
+                );
                 None
             }
         };
@@ -1818,7 +1825,7 @@ impl Client {
                         .await;
                 }
                 Some(Err(error)) => {
-                    warn!("Primary startup rejected server device identity: {error}");
+                    warn!("Primary startup rejected server device identity; reason=node_io_primary_identity_rejected");
                     Box::pin(client_clone.reject_primary_identity(task_generation)).await;
                     return;
                 }
@@ -1841,14 +1848,14 @@ impl Client {
                 // the task retained throughout the offline drain.
                 if client_clone.is_mobile_primary()
                     && let Some(pn) = device_snapshot.pn.as_ref()
-                    && let Err(error) = Box::pin(client_clone.add_lid_pn_mapping(
+                    && let Err(_error) = Box::pin(client_clone.add_lid_pn_mapping(
                         lid.user.as_str(),
                         pn.user.as_str(),
                         wacore::types::lid_pn::LearningSource::Other,
                     ))
                     .await
                 {
-                    warn!("Failed to persist primary own-account LID mapping: {error}");
+                    warn!("Failed to persist primary own-account LID mapping; reason=node_io_primary_lid_persist");
                 }
                 if device_snapshot.lid.as_ref() != Some(&lid) {
                     debug!("Updating LID from server to '{}'", lid.observe());
@@ -1918,7 +1925,7 @@ impl Client {
                     .ensure_primary_app_state_key(session.app_state_key())
                     .await
                 {
-                    warn!("Primary startup cannot initialize authoritative app-state: {error}");
+                    warn!("Primary startup cannot initialize authoritative app-state; reason=node_io_primary_app_state_init");
                     Box::pin(client_clone.fail_primary_app_state_startup(task_generation)).await;
                     return;
                 }
@@ -1974,10 +1981,10 @@ impl Client {
                     // `set_passive(false)` that gates offline delivery, where its two
                     // serial DB reads delayed the backlog for a log line.
                     if !key_client.is_mobile_primary()
-                        && let Err(e) = key_client.log_primary_phone_session_state().await
+                        && let Err(_e) = key_client.log_primary_phone_session_state().await
                         && !key_client.is_shutting_down()
                     {
-                        warn!(target: "Client/PDO", "Failed to check the primary-phone session on login: {e:?}");
+                        warn!(target: "Client/PDO", "Failed to check the primary-phone session on login; reason=node_io_primary_phone_session_check");
                     }
 
                     match key_client.upload_pre_keys_at_login().await {
@@ -1991,15 +1998,15 @@ impl Client {
                             {
                                 return;
                             }
-                            if let Err(e) = key_client.upload_pq_pre_keys().await
+                            if let Err(_e) = key_client.upload_pq_pre_keys().await
                                 && !key_client.is_shutting_down()
                             {
-                                warn!("Failed to upload Kyber prekeys during startup: {e}");
+                                warn!("Failed to upload Kyber prekeys during startup; reason=node_io_startup_kyber_prekeys");
                             }
                         }
-                        Err(e) => {
+                        Err(_e) => {
                             if !key_client.is_shutting_down() {
-                                warn!("Failed to upload pre-keys during startup: {e:?}");
+                                warn!("Failed to upload pre-keys during startup; reason=node_io_startup_prekeys");
                             }
                         }
                     }
@@ -2009,10 +2016,10 @@ impl Client {
                     if key_client.connection_generation.load(Ordering::SeqCst) != key_generation {
                         return;
                     }
-                    if let Err(e) = key_client.maybe_rotate_signed_pre_key().await
+                    if let Err(_e) = key_client.maybe_rotate_signed_pre_key().await
                         && !key_client.is_shutting_down()
                     {
-                        warn!("Signed pre-key rotation check failed: {e:?}");
+                        warn!("Signed pre-key rotation check failed; reason=node_io_signed_prekey_rotation");
                     }
                 }));
 
@@ -2026,10 +2033,10 @@ impl Client {
             }
             // Release the IQ future before the offline drain instead of retaining
             // its tracing-expanded storage in this task for the whole backlog.
-            if let Err(e) = Box::pin(client_clone.set_passive(false)).await
+            if let Err(_e) = Box::pin(client_clone.set_passive(false)).await
                 && !client_clone.is_shutting_down()
             {
-                warn!("Failed to send post-connect active IQ: {e:?}");
+                warn!("Failed to send post-connect active IQ; reason=node_io_active_iq_send");
             }
 
             // Primary references announce availability immediately after active,
@@ -2041,7 +2048,7 @@ impl Client {
                 match Box::pin(client_clone.send_automatic_available()).await {
                     Ok(true) => debug!("Primary initial presence sent successfully."),
                     Ok(false) => {}
-                    Err(e) => warn!("Failed to send primary initial presence: {e:?}"),
+                    Err(_) => warn!("Failed to send primary initial presence; reason=node_io_primary_presence_send"),
                 }
             }
 
@@ -2128,31 +2135,31 @@ impl Client {
                 {
                     let pq_client = bg_client.clone();
                     bg_client.runtime.spawn_detached(Box::pin(async move {
-                        if let Err(e) = pq_client.upload_pq_pre_keys().await
+                        if let Err(_e) = pq_client.upload_pq_pre_keys().await
                             && !pq_client.is_shutting_down()
                         {
-                            warn!("Failed to upload Kyber prekeys after the props fetch: {e}");
+                            warn!("Failed to upload Kyber prekeys after the props fetch; reason=node_io_post_props_kyber_prekeys");
                         }
                     }));
                 }
 
                 // Suppress warnings if connection closed while queries were in-flight
                 if !bg_client.is_shutting_down() {
-                    if let Err(e) = r_props {
-                        warn!("Background init: Failed to fetch props: {e:?}");
+                    if let Err(_e) = r_props {
+                        warn!("Background init: Failed to fetch props; reason=node_io_background_props");
                     }
-                    if let Err(e) = r_block {
-                        warn!("Background init: Failed to fetch blocklist: {e:?}");
+                    if let Err(_e) = r_block {
+                        warn!("Background init: Failed to fetch blocklist; reason=node_io_background_blocklist");
                     }
                     // `refresh_privacy_settings` has already published the
                     // readreceipts value under the manager's publication
                     // rules, with `bg_generation` preserved from this
                     // task's entry and re-checked at the mutation point.
-                    if let Err(e) = r_priv {
-                        warn!("Background init: Failed to fetch privacy settings: {e:?}");
+                    if let Err(_e) = r_priv {
+                        warn!("Background init: Failed to fetch privacy settings; reason=node_io_background_privacy");
                     }
-                    if let Err(e) = r_digest {
-                        warn!("Background init: Failed to validate digest key: {e:?}");
+                    if let Err(_e) = r_digest {
+                        warn!("Background init: Failed to validate digest key; reason=node_io_background_digest_key");
                     }
                     if let Err(e) = r_devices {
                         bg_client.log_sync_error("sync own device list", &e);
@@ -2160,10 +2167,10 @@ impl Client {
                 }
 
                 // Prune expired tcTokens on connect (matches WhatsApp Web's PrivacyTokenJob)
-                if let Err(e) = bg_client.tc_token().prune_expired().await
+                if let Err(_e) = bg_client.tc_token().prune_expired().await
                     && !bg_client.is_shutting_down()
                 {
-                    warn!("Background init: Failed to prune expired tc_tokens: {e:?}");
+                    warn!("Background init: Failed to prune expired tc_tokens; reason=node_io_background_tctoken_prune");
                 }
             }));
 
@@ -2207,7 +2214,7 @@ impl Client {
                     match client_clone.send_automatic_available().await {
                         Ok(true) => debug!("Initial presence sent successfully."),
                         Ok(false) => {}
-                        Err(e) => warn!("Failed to send initial presence: {e:?}"),
+                        Err(_) => warn!("Failed to send initial presence; reason=node_io_presence_send"),
                     }
                 }
 
@@ -2390,7 +2397,7 @@ impl Client {
                 warn!(
                     target: "Client/AppState",
                     "Critical app state sync produced no answer within {CRITICAL_SYNC_TIMEOUT_SECS}s. \
-                     Reconnecting to retry."
+                     Reconnecting to retry. reason=node_io_critical_sync_timeout"
                 );
                 // WhatsApp Web does socketLogout here which clears device identity.
                 // We reconnect instead — preserving credentials and keeping the
@@ -2472,7 +2479,7 @@ impl Client {
                 if !outcome.all_synced() {
                     warn!(
                         target: "Client/AppState",
-                        "Critical app state sync incomplete (fatal={:?} retryable={:?} skipped={:?}); connecting anyway",
+                        "Critical app state sync incomplete (fatal={:?} retryable={:?} skipped={:?}); connecting anyway; reason=node_io_critical_sync_incomplete",
                         outcome.fatal, outcome.retryable, outcome.skipped
                     );
                 }
@@ -2625,7 +2632,7 @@ impl Client {
     /// reaching one means the id spaces collided; the waiter is dropped and
     /// its request times out.
     fn warn_ack_for_stream_waiter() {
-        warn!(target: "Client/IQ", "ack id collided with a pending streaming IQ waiter; dropping the waiter");
+        warn!(target: "Client/IQ", "ack id collided with a pending streaming IQ waiter; dropping the waiter; reason=node_io_streaming_iq_ack_collision");
     }
 
     /// `<ack refresh_lid="true">`: the server telling us the LID mapping we hold
@@ -2829,10 +2836,10 @@ impl Client {
                         group_handle.as_ref(),
                     );
                     futures::pin_mut!(repair, timeout);
-                    if let futures::future::Either::Left((Err(error), _)) =
+                    if let futures::future::Either::Left((Err(_error), _)) =
                         futures::future::select(repair, timeout).await
                     {
-                        warn!("Group phash repair failed: {error}");
+                        warn!("Group phash repair failed; reason=node_io_group_phash_repair");
                     }
                     return;
                 }
@@ -2895,7 +2902,7 @@ impl Client {
                 return;
             }
             let group_str = group.to_string();
-            if let Err(e) = client
+            if let Err(_e) = client
                 .set_sender_key_status_for_devices(&group_str, &skdm_devices, false, true)
                 .await
             {
@@ -2903,24 +2910,21 @@ impl Client {
                 // the SKDM again. Dropping the whole tracking forces a full
                 // redistribution instead.
                 warn!(
-                    "Failed to un-mark sender key devices after a rejected send to {}: {e:?}",
-                    group.observe()
+                    "Failed to un-mark sender key devices after a rejected send; reason=node_io_sender_key_unmark"
                 );
-                if let Err(e) = client.reset_sender_key_device_tracking(&group_str).await {
+                if let Err(_e) = client.reset_sender_key_device_tracking(&group_str).await {
                     warn!(
-                        "Failed to reset sender key tracking for {}: {e:?}",
-                        group.observe()
+                        "Failed to reset sender key tracking; reason=node_io_sender_key_reset"
                     );
                 }
             }
         }));
     }
 
-    fn warn_ack_waiter_dropped(rejected: &Arc<wacore_binary::OwnedNodeRef>) {
+    fn warn_ack_waiter_dropped(_rejected: &Arc<wacore_binary::OwnedNodeRef>) {
         warn!(
             target: "Client/Ack",
-            "Failed to send ACK response to waiter: {}. Receiver was likely dropped.",
-            StanzaSummary::from(rejected.get())
+            "Failed to send ACK response to waiter. Receiver was likely dropped. reason=node_io_ack_waiter_dropped"
         );
     }
 
@@ -2942,27 +2946,19 @@ impl Client {
                 "463" => {
                     warn!(
                         target: "Client/Ack",
-                        "Received 463 (MissingTcToken) nack: {}. \
-                         The recipient requires a valid tctoken or cstoken. \
-                         This may indicate a reachout timelock on the account.",
-                        StanzaSummary::from(node)
+                        "Received 463 (MissingTcToken) nack: the recipient requires a valid tctoken or cstoken; reason=node_io_nack_missing_tctoken"
                     );
                 }
                 "479" => {
                     warn!(
                         target: "Client/Ack",
-                        "Received 479 (SmaxInvalid) nack: {}. \
-                         A stanza field has an incorrect format (e.g. wrong JID format or content type).",
-                        StanzaSummary::from(node)
+                        "Received 479 (SmaxInvalid) nack: a stanza field has an incorrect format; reason=node_io_nack_smax_invalid"
                     );
                 }
                 _ => {
                     warn!(
                         target: "Client/Ack",
-                        "Received nack: {}; the message was likely \
-                         not delivered (e.g. 400 = malformed stanza, 404 = recipient \
-                         not found, 503 = service unavailable).",
-                        StanzaSummary::from(node)
+                        "Received nack; the message was likely not delivered; reason=node_io_nack"
                     );
                 }
             }
@@ -3121,7 +3117,7 @@ impl Client {
                     // outgoing sends bail fast instead of being interpreted as abuse
                     // while we wait for the (likely-imminent) reconnect.
                     warn!(
-                        "Got 429 stream error (rate limited). Will auto-reconnect with extended backoff."
+                        "Got 429 stream error (rate limited). Will auto-reconnect with extended backoff. reason=node_io_stream_error_rate_limited"
                     );
                     self.invalidate_session_authentication();
                     self.apply_reconnect_penalty(5);
@@ -3183,7 +3179,9 @@ impl Client {
                         // ack-shaped errors below stay informational — closing
                         // on those is a reconnect-storm trade-off with no
                         // evidence the server holds the socket open.
-                        warn!("Stream error {code}: closing socket to recycle the stream");
+                        warn!(
+                            "Stream error {code}: closing socket to recycle the stream; reason=node_io_stream_error_close"
+                        );
                         self.invalidate_session_authentication();
                         should_disconnect = true;
                         stream_error_close = Some(Some(parsed));
@@ -3195,7 +3193,7 @@ impl Client {
                         // Counts toward the reconnect backoff (not an expected
                         // disconnect); is_logged_in clears so sends bail fast.
                         warn!(
-                            "Stream error <xml-not-well-formed>: closing socket to recycle the stream"
+                            "Stream error <xml-not-well-formed>: closing socket to recycle the stream; reason=node_io_stream_error_bad_xml"
                         );
                         self.invalidate_session_authentication();
                         should_disconnect = true;
@@ -3204,11 +3202,11 @@ impl Client {
                         warn!(
                             "Stream error carrying {}: the server is \
                              still owed a transport ack for that stanza and recycles the stream \
-                             until it arrives; reconnect follows on stream end",
+                             until it arrives; reconnect follows on stream end; reason=node_io_stream_error_ack",
                             StanzaSummary::from(ack)
                         );
                     } else {
-                        warn!("Unknown stream error: {}", StanzaSummary::from(node));
+                        warn!("Unknown stream error; reason=node_io_unknown_stream_error");
                     }
                     self.core.event_bus.dispatch(Event::StreamError(
                         crate::types::events::StreamError::builder()
@@ -3283,8 +3281,7 @@ impl Client {
         if reason.is_logged_out() {
             // `location` (e.g. "rva") is a routing token, not the cause.
             warn!(
-                "Got {reason:?} connect failure, logging out: {}",
-                StanzaSummary::from(node)
+                "Got {reason:?} connect failure, logging out; reason=node_io_connect_failure_logged_out"
             );
             self.core.event_bus.dispatch(Event::LoggedOut(Box::new(
                 crate::types::events::LoggedOut::builder()
@@ -3300,10 +3297,7 @@ impl Client {
             && let Ok(expire_secs) = i64::try_from(expire_secs)
             && expire_secs <= i64::MAX / 1000
         {
-            warn!(
-                "Temporary ban connect failure: {}",
-                StanzaSummary::from(node)
-            );
+            warn!("Temporary ban connect failure; reason=node_io_connect_failure_temp_banned");
             self.core.event_bus.dispatch(Event::TemporaryBan(Box::new(
                 crate::types::events::TemporaryBan::builder()
                     .code(crate::types::events::TempBanReason::from(ban_code))
@@ -3314,7 +3308,7 @@ impl Client {
                     .build(),
             )));
         } else if let ConnectFailureReason::ClientOutdated = reason {
-            error!("Client is outdated and was rejected by server.");
+            error!("Client is outdated and was rejected by server; reason=node_io_client_outdated");
             self.core.event_bus.dispatch(Event::ClientOutdated(
                 crate::types::events::ClientOutdated::builder()
                     .raw(node.to_owned())
@@ -3325,7 +3319,7 @@ impl Client {
             // or does not fit a `Duration`: WA Web errors out there instead of
             // reporting a zero-length ban, so the raw stanza is all we can
             // honestly hand over.
-            warn!("Unknown connect failure: {}", StanzaSummary::from(node));
+            warn!("Unknown connect failure; reason=node_io_unknown_connect_failure");
             self.core.event_bus.dispatch(Event::ConnectFailure(
                 crate::types::events::ConnectFailure::builder()
                     .reason(reason)
@@ -3364,8 +3358,8 @@ impl Client {
             let from_jid = parser.jid("from");
             let id = parser.optional_string("id").map(|s| s.to_string());
             let pong = build_pong(from_jid.to_string(), id.as_deref());
-            if let Err(e) = self.send_node(pong).await {
-                warn!("Failed to send pong: {e:?}");
+            if let Err(_e) = self.send_node(pong).await {
+                warn!("Failed to send pong; reason=node_io_pong_send");
             }
             return true;
         }

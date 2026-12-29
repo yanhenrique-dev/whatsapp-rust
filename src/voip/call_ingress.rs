@@ -201,20 +201,24 @@ pub(crate) async fn ingest_stanza_observed(
         Ok(Some(call)) => call,
         Ok(None) => {
             if let Some(ack) = typed_control_ack.take()
-                && let Err(error) = host.send_node(ack).await
+                && let Err(_error) = host.send_node(ack).await
             {
-                warn!("call: failed to acknowledge unrecognized typed control: {error}");
+                warn!(
+                    "call: failed to acknowledge unrecognized typed control; reason=call_ingress_ack_unrecognized_control"
+                );
             }
             debug!("call: ignoring unrecognized action (forward-compat)");
             return out;
         }
-        Err(e) => {
+        Err(_e) => {
             if let Some(ack) = typed_control_ack.take()
-                && let Err(error) = host.send_node(ack).await
+                && let Err(_error) = host.send_node(ack).await
             {
-                warn!("call: failed to acknowledge malformed typed control: {error}");
+                warn!(
+                    "call: failed to acknowledge malformed typed control; reason=call_ingress_ack_malformed_control"
+                );
             }
-            warn!("call: failed to parse stanza: {e}");
+            warn!("call: failed to parse stanza; reason=call_ingress_parse_stanza");
             return out;
         }
     };
@@ -258,8 +262,10 @@ pub(crate) async fn ingest_stanza_observed(
         // uncommitted.
         if let Some(ack) = typed_control_ack.take() {
             typed_control_acked = true;
-            if let Err(error) = host.send_node(ack).await {
-                warn!("call: failed to acknowledge group update before epoch fanout: {error}");
+            if let Err(_error) = host.send_node(ack).await {
+                warn!(
+                    "call: failed to acknowledge group update before epoch fanout; reason=call_ingress_ack_group_update"
+                );
             }
         }
     }
@@ -269,15 +275,17 @@ pub(crate) async fn ingest_stanza_observed(
     } else {
         None
     };
-    if let Some(action_type) = typed_control_type
+    if let Some(_action_type) = typed_control_type
         && !typed_control_acked
     {
         let Some(ack) = typed_control_ack.take() else {
-            warn!("call: {action_type} stanza has no routable id; leaving it uncommitted");
+            warn!(
+                "call: typed control stanza has no routable id; leaving it uncommitted; reason=call_ingress_control_no_route_id"
+            );
             return out;
         };
-        if let Err(error) = host.send_node(ack).await {
-            warn!("call: failed to send typed {action_type} ack: {error}");
+        if let Err(_error) = host.send_node(ack).await {
+            warn!("call: failed to send typed control ack; reason=call_ingress_ack_typed_control");
             return out;
         }
     }
@@ -329,8 +337,7 @@ pub(crate) async fn ingest_stanza_observed(
         && !is_call_service_sender(&routed_call_sender(&call), call.action.call_id())
     {
         warn!(
-            "call: rejected group terminate from non-creator sender for {}",
-            call.action.call_id()
+            "call: rejected group terminate from non-creator sender; reason=call_ingress_group_terminate_unauthorized"
         );
         return out;
     }
@@ -447,10 +454,9 @@ pub(crate) async fn ingest_stanza_observed(
                     false
                 }
                 Ok(None) => true,
-                Err(reason) => {
+                Err(_reason) => {
                     warn!(
-                        "call: rejected invalid initial group snapshot for {}: {reason:?}",
-                        call.action.call_id()
+                        "call: rejected invalid initial group snapshot; reason=call_ingress_group_snapshot_invalid"
                     );
                     true
                 }
@@ -474,11 +480,13 @@ pub(crate) async fn ingest_stanza_observed(
             ));
         }
     }
-    if is_offer && let Err(e) = send_offer_receipt(&*host, &call).await {
-        warn!("call: failed to send offer ack receipt: {e}");
+    if is_offer && let Err(_e) = send_offer_receipt(&*host, &call).await {
+        warn!("call: failed to send offer ack receipt; reason=call_ingress_offer_ack_receipt");
     }
     if let Err(error) = learn_offer_identity(&*host, &call).await {
-        warn!("call: failed to persist/migrate caller LID-PN mapping: {error}");
+        warn!(
+            "call: failed to persist/migrate caller LID-PN mapping; reason=call_ingress_identity_mapping"
+        );
         if identity_failure == IdentityFailure::DropOffer {
             // Returning drops the unretained ringing token with the offer.
             out.identity_error = Some(error);
@@ -699,10 +707,9 @@ pub(crate) async fn ingest_stanza_observed(
                     }
                     false
                 }
-                Err(error) => {
+                Err(_error) => {
                     warn!(
-                        "call: rejected encrypted group epoch for {}: {error}",
-                        rekey.call_id
+                        "call: rejected encrypted group epoch; reason=call_ingress_enc_rekey_rejected"
                     );
                     false
                 }
@@ -787,7 +794,9 @@ pub(crate) async fn ingest_stanza_observed(
                     },
                 );
             } else {
-                warn!("call: rejected hand state from unauthorized sender for {call_id}");
+                warn!(
+                    "call: rejected hand state from unauthorized sender; reason=call_ingress_hand_unauthorized"
+                );
                 dispatch_call = false;
             }
         }
@@ -830,7 +839,9 @@ pub(crate) async fn ingest_stanza_observed(
                     },
                 );
             } else {
-                warn!("call: rejected mute state from unauthorized sender for {call_id}");
+                warn!(
+                    "call: rejected mute state from unauthorized sender; reason=call_ingress_mute_unauthorized"
+                );
                 dispatch_call = false;
             }
         }
@@ -861,7 +872,9 @@ pub(crate) async fn ingest_stanza_observed(
                         })
                         .unwrap_or(false);
                 if !media_allows_share {
-                    warn!("call: rejected screen-share start for audio-only group {call_id}");
+                    warn!(
+                        "call: rejected screen-share start for audio-only group; reason=call_ingress_screen_share_audio_only"
+                    );
                     dispatch_call = false;
                 } else if registry.set_screen_share_if_current(
                     call_id,
@@ -902,7 +915,9 @@ pub(crate) async fn ingest_stanza_observed(
                     },
                 );
             } else {
-                warn!("call: rejected screen-share state from unauthorized sender for {call_id}");
+                warn!(
+                    "call: rejected screen-share state from unauthorized sender; reason=call_ingress_screen_share_unauthorized"
+                );
                 dispatch_call = false;
             }
         }
@@ -1076,8 +1091,10 @@ impl Drop for GroupOfferAttempt {
 /// call-creator. Learned before the offer is surfaced; the host owns persistence, migration and
 /// conflict reconciliation.
 async fn learn_identity(host: &dyn DirectCallHost, call: &IncomingCall) {
-    if let Err(error) = learn_offer_identity(host, call).await {
-        warn!("call: failed to persist/migrate caller LID-PN mapping: {error}");
+    if let Err(_error) = learn_offer_identity(host, call).await {
+        warn!(
+            "call: failed to persist/migrate caller LID-PN mapping; reason=call_ingress_identity_mapping"
+        );
     }
 }
 
@@ -1089,8 +1106,7 @@ pub(crate) async fn apply_current_group_control(
     let call_id = call.action.call_id();
     let Some((generation, lock)) = registry.current_group_transition(call_id) else {
         warn!(
-            "call: rejected {} without a matching group offer for {call_id}",
-            call.action.wire_tag()
+            "call: rejected group control without a matching group offer; reason=call_ingress_group_control_without_offer"
         );
         answer_undecrypted_enc_rekey(&**host, call).await;
         return false;
@@ -1125,8 +1141,7 @@ pub(crate) async fn apply_current_decrypted_group_epoch_in_epoch(
     let registry = host.call_registry();
     let Some((generation, lock)) = registry.current_group_transition(&rekey.call_id) else {
         warn!(
-            "call: rejected enc_rekey without a matching group offer for {}",
-            rekey.call_id
+            "call: rejected enc_rekey without a matching group offer; reason=call_ingress_enc_rekey_without_offer"
         );
         return;
     };
@@ -1143,8 +1158,7 @@ pub(crate) async fn apply_current_decrypted_group_epoch_in_epoch(
         sender,
     ) {
         warn!(
-            "call: rejected group epoch from unauthorized sender for {}",
-            rekey.call_id
+            "call: rejected group epoch from unauthorized sender; reason=call_ingress_group_epoch_unauthorized"
         );
         return;
     }
@@ -1159,8 +1173,7 @@ pub(crate) async fn apply_current_waiting_room_update(
     let registry = host.call_registry();
     let Some((generation, lock)) = registry.current_group_transition(&room.call_id) else {
         warn!(
-            "call: rejected waiting-room snapshot without a matching link join for {}",
-            room.call_id
+            "call: rejected waiting-room snapshot without a matching link join; reason=call_ingress_waiting_room_without_join"
         );
         return false;
     };
@@ -1182,8 +1195,7 @@ fn apply_waiting_room_update(
         &routed_call_sender(call),
     ) {
         warn!(
-            "call: rejected waiting-room snapshot from unauthorized sender for {}",
-            room.call_id
+            "call: rejected waiting-room snapshot from unauthorized sender; reason=call_ingress_waiting_room_unauthorized"
         );
         return false;
     }
@@ -1199,8 +1211,7 @@ fn apply_waiting_room_update(
         GroupStateApply::Stale | GroupStateApply::UnknownCall => false,
         GroupStateApply::IdentityMismatch | GroupStateApply::InvalidSnapshot => {
             warn!(
-                "call: rejected invalid waiting-room snapshot for {}",
-                room.call_id
+                "call: rejected invalid waiting-room snapshot; reason=call_ingress_waiting_room_invalid"
             );
             false
         }
@@ -1284,7 +1295,7 @@ async fn answer_group_rekey(
     {
         Ok(fanout) => {
             let fanout_generation = fanout.generation();
-            if let Err(error) = fanout.commit(|epoch| {
+            if let Err(_error) = fanout.commit(|epoch| {
                 fanout_generation
                     .is_some_and(|generation| {
                         registry.send_group_epoch_if_current(
@@ -1298,8 +1309,7 @@ async fn answer_group_rekey(
                     .ok_or(CallError::Media("local group epoch consumer closed"))
             }) {
                 warn!(
-                    "call: failed to commit requested group epoch for {}: {error}",
-                    call_id
+                    "call: failed to commit requested group epoch; reason=call_ingress_group_epoch_commit"
                 );
                 registry.send_call_event_if_current(
                     call_id,
@@ -1308,10 +1318,9 @@ async fn answer_group_rekey(
                 );
             }
         }
-        Err(error) => {
+        Err(_error) => {
             warn!(
-                "call: failed to distribute requested group epoch for {}: {error}",
-                call_id
+                "call: failed to distribute requested group epoch; reason=call_ingress_group_epoch_distribute"
             );
             registry.send_call_event_if_current(call_id, generation, CallEvent::GroupRekeyFailed);
         }
@@ -1335,8 +1344,7 @@ pub(crate) async fn apply_group_control(
             ) && !is_call_service_sender(&sender, &update.call_id)
             {
                 warn!(
-                    "call: rejected group snapshot from non-creator sender for {}",
-                    update.call_id
+                    "call: rejected group snapshot from non-creator sender; reason=call_ingress_group_snapshot_unauthorized"
                 );
                 return false;
             }
@@ -1371,8 +1379,7 @@ pub(crate) async fn apply_group_control(
                         committed,
                     ) {
                         warn!(
-                            "call: terminating {} after its committed group snapshot could not reach media",
-                            update.call_id
+                            "call: terminating after its committed group snapshot could not reach media; reason=call_ingress_group_snapshot_media_dispatch"
                         );
                         registry.remove_if_current(&update.call_id, generation);
                         return false;
@@ -1401,9 +1408,8 @@ pub(crate) async fn apply_group_control(
                             armed: true,
                         };
                         match host.send_node(enabled).await {
-                            Err(error) => warn!(
-                                "call: failed to announce promoted video for {}: {error}",
-                                update.call_id
+                            Err(_error) => warn!(
+                                "call: failed to announce promoted video; reason=call_ingress_promoted_video_announce"
                             ),
                             Ok(()) => {
                                 rollback.armed = false;
@@ -1522,8 +1528,7 @@ pub(crate) async fn apply_group_control(
                 GroupStateApply::UnknownCall => false,
                 GroupStateApply::IdentityMismatch | GroupStateApply::InvalidSnapshot => {
                     warn!(
-                        "call: rejected invalid group snapshot for {}",
-                        update.call_id
+                        "call: rejected invalid group snapshot; reason=call_ingress_group_snapshot_invalid_state"
                     );
                     false
                 }
@@ -1538,8 +1543,7 @@ pub(crate) async fn apply_group_control(
                 &sender,
             ) {
                 warn!(
-                    "call: rejected group epoch from unauthorized sender for {}",
-                    rekey.call_id
+                    "call: rejected group epoch from unauthorized sender; reason=call_ingress_group_epoch_unauthorized"
                 );
                 answer_undecrypted_enc_rekey(&**host, call).await;
                 return false;
@@ -1550,10 +1554,9 @@ pub(crate) async fn apply_group_control(
                 Ok(raw_epoch) => {
                     commit_decrypted_group_epoch(&**host, rekey, generation, &raw_epoch)
                 }
-                Err(error) => {
+                Err(_error) => {
                     warn!(
-                        "call: rejected encrypted group epoch for {}: {error}",
-                        rekey.call_id
+                        "call: rejected encrypted group epoch; reason=call_ingress_enc_rekey_rejected"
                     );
                 }
             }
@@ -1604,16 +1607,13 @@ async fn decrypt_group_epoch_with_answer(
 
 async fn send_enc_rekey_answer(
     host: &dyn DirectCallHost,
-    rekey: &GroupCallEncRekey,
+    _rekey: &GroupCallEncRekey,
     answer: Option<wacore_binary::Node>,
 ) {
     if let Some(answer) = answer
-        && let Err(error) = host.send_node(answer).await
+        && let Err(_error) = host.send_node(answer).await
     {
-        warn!(
-            "call: failed to answer enc_rekey for {}: {error}",
-            rekey.call_id
-        );
+        warn!("call: failed to answer enc_rekey; reason=call_ingress_enc_rekey_answer");
     }
 }
 
