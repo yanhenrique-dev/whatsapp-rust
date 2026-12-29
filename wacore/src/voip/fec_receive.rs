@@ -74,7 +74,7 @@ pub struct Released {
     /// delivered, unlike a received packet's, which went on arrival.
     pub rebuilt: bool,
     /// The first packet released after a gap was abandoned unrepaired.
-    pub after_gap: bool,
+    pub(crate) after_gap: bool,
 }
 
 struct Held {
@@ -539,6 +539,11 @@ mod tests {
         assert!(fec.arrive(50, 4, packet(4, &[4])).is_empty());
         let ready = fec.arrive(10 + HOLD_MS, 5, packet(5, &[5]));
         assert_eq!(sequences(&ready), vec![3, 4, 5]);
+        assert!(
+            ready[0].after_gap,
+            "the first packet after the skipped gap is marked"
+        );
+        assert!(!ready[1].after_gap && !ready[2].after_gap);
         let stats = fec.take_stats();
         assert_eq!((stats.gaps_skipped, stats.packets_skipped), (1, 1));
     }

@@ -19,6 +19,7 @@ use crate::voip::rtp::RTP_PAYLOAD_TYPE_APP_DATA;
 use crate::voip::rtp::{RtpHeader, parse_rtp_header};
 use crate::voip::session::{
     MediaPipeline, MediaPipelineParams, SrtpReceiveError, VideoPipeline, VideoPipelineParams,
+    VideoReassemblyStats,
 };
 use crate::voip::ssrc::{
     APP_DATA_SSRC_SLOT_WORD, derive_video_participant_ssrc, derive_wasm_participant_ssrc,
@@ -105,6 +106,9 @@ pub struct ParticipantVideo {
     pub access_units: Vec<(u32, Vec<u8>)>,
     pub(crate) orientations: Vec<Option<u8>>,
     pub(crate) payload_len: usize,
+    pub(crate) reassembly: VideoReassemblyStats,
+    pub(crate) tainted: Vec<u32>,
+    pub(crate) sequence_gap: u16,
 }
 
 struct ParticipantReceiver {
@@ -119,6 +123,7 @@ struct ParticipantReceiver {
     audio: Option<MediaPipeline>,
     app_data: Option<MediaPipeline>,
     video: Option<VideoPipeline>,
+    video_expected: Option<(u32, u16)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -604,17 +609,49 @@ impl GroupMediaRegistry {
     }
 
     pub fn unprotect_video(&mut self, packet: &[u8]) -> Option<ParticipantVideo> {
-        let ssrc = parse_rtp_header(packet)?.ssrc;
+        let parsed = parse_rtp_header(packet)?;
+        let ssrc = parsed.ssrc;
         let participant_id = self.video_routes.get(&ssrc)?.clone();
         let receiver = self.receivers.get_mut(&participant_id)?;
         if !receiver.video_enabled {
             return None;
         }
-        let (header, access_units, _, payload_len) = receiver
-            .video
-            .as_mut()?
-            .unprotect_video_packet_split(packet)
-            .ok()?;
+        let (sequence_gap, update_expected) = match receiver.video_expected {
+            Some((last_ssrc, expected)) if last_ssrc == ssrc => {
+                let ahead = parsed.sequence_number.wrapping_sub(expected);
+                if ahead >= 0x8000 {
+                    (0, false)
+                } else {
+                    (ahead, true)
+                }
+            }
+            _ => (0, true),
+        };
+        let (header, access_units, _, payload_len) = {
+            let video = receiver.video.as_mut()?;
+            if sequence_gap > 0 {
+                video.note_loss_before();
+            }
+            match video.unprotect_video_packet_split(packet) {
+                Ok(result) => (result.0, result.1, result.2, result.3),
+                Err(_) => {
+                    if sequence_gap > 0 {
+                        video.cancel_loss_before();
+                    }
+                    return None;
+                }
+            }
+        };
+        if update_expected {
+            receiver.video_expected = Some((header.ssrc, header.sequence_number.wrapping_add(1)));
+        }
+        let (reassembly, tainted) = {
+            let video = receiver.video.as_mut()?;
+            (
+                video.take_reassembly_stats(),
+                video.take_tainted_timestamps(),
+            )
+        };
         let (access_units, orientations) = access_units
             .into_iter()
             .map(|(timestamp, data, orientation)| ((timestamp, data), orientation))
@@ -628,7 +665,21 @@ impl GroupMediaRegistry {
             access_units,
             orientations,
             payload_len,
+            reassembly,
+            tainted,
+            sequence_gap,
         })
+    }
+
+    /// Clear per-participant video stream expectations and depacketizer state on a new epoch.
+    /// SRTP receive ROC/replay state is preserved; only media-session reassembly/gate state resets.
+    pub(crate) fn reset_video_gates(&mut self) {
+        for receiver in self.receivers.values_mut() {
+            receiver.video_expected = None;
+            if let Some(video) = receiver.video.as_mut() {
+                video.reset_depacketizer();
+            }
+        }
     }
 
     pub fn unprotect_app_data(&mut self, packet: &[u8]) -> Option<ParticipantMedia> {
@@ -816,6 +867,7 @@ impl GroupMediaRegistry {
             audio: Some(audio),
             app_data: Some(app_data),
             video,
+            video_expected: None,
         })
     }
 
@@ -842,6 +894,7 @@ impl GroupMediaRegistry {
             audio: None,
             app_data: None,
             video: None,
+            video_expected: None,
         }
     }
 

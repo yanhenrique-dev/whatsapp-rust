@@ -3685,8 +3685,8 @@ mod tests {
         })
         .unwrap();
         let make_au = |len: usize| -> Vec<u8> {
-            let mut au = vec![0, 0, 0, 1, 0x65];
-            au.extend((0..len).map(|i| (i % 251) as u8));
+            let mut au = vec![0, 0, 0, 1, 0x65, 0x80];
+            au.extend((0..len.saturating_sub(1)).map(|i| (i % 251) as u8));
             au
         };
         let peer_au = make_au(2000);

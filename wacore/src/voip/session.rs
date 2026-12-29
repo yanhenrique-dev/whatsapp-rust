@@ -1404,6 +1404,15 @@ impl VideoPipeline {
         self.depacketizer.take_tainted_timestamps()
     }
 
+    /// Note that a sequence gap preceded the next packet pushed into the depacketizer.
+    pub(crate) fn note_loss_before(&mut self) {
+        self.depacketizer.note_loss_before();
+    }
+
+    pub(crate) fn cancel_loss_before(&mut self) {
+        self.depacketizer.cancel_loss_before();
+    }
+
     /// Outbound: packetize one Annex-B access unit and protect each RTP packet.
     ///
     /// With FEC configured the result also holds repair packets, payload type
@@ -1772,7 +1781,9 @@ impl VideoPipeline {
         let completed = match held_at {
             None => {
                 let mut completed = Vec::new();
-                if !invalid_padding {
+                if invalid_padding {
+                    self.depacketizer.note_dropped_packet(header.timestamp);
+                } else {
                     self.depacketize(packet, &header, &payload, &mut completed);
                 }
                 completed
@@ -1803,12 +1814,14 @@ impl VideoPipeline {
     /// Feed plaintext packets the hold released, in order.
     fn reassemble(&mut self, packets: Vec<Released>) -> Vec<TimestampedAccessUnit> {
         let mut completed = Vec::new();
+        let mut loss_before = false;
         for Released {
             packet: plain,
             rebuilt,
             after_gap,
         } in packets
         {
+            loss_before |= after_gap;
             let (Some(header), Some(header_len)) =
                 (parse_rtp_header(&plain), rtp_header_byte_length(&plain))
             else {
@@ -1817,12 +1830,13 @@ impl VideoPipeline {
             let mut payload = plain[header_len..].to_vec();
             let audio = super::rtp::split_whatsapp_audio_piggyback(&plain, &mut payload);
             if audio.is_none() && !super::rtp::strip_rtp_padding(&plain, &mut payload) {
+                self.depacketizer.note_dropped_packet(header.timestamp);
                 continue;
             }
             if rebuilt && let Some(audio) = audio {
                 self.recovered_audio.push(audio);
             }
-            if after_gap {
+            if std::mem::take(&mut loss_before) {
                 self.depacketizer.note_loss_before();
             }
             self.depacketize(&plain, &header, &payload, &mut completed);
@@ -4670,5 +4684,67 @@ mod tests {
             rx.reassemble(vec![released(plain(102, true, &padded(&nal2)))]),
             vec![(90_000, expected_au, None)]
         );
+    }
+    #[test]
+    fn reassemble_propagates_after_gap_through_a_discarded_padding_packet() {
+        let call_key: Vec<u8> = (0u8..32).collect();
+        let me = "111111111111111:0@lid";
+        let peer = "222222222222222:0@lid";
+        let mut rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+        let plain =
+            |sequence_number: u16, marker: bool, timestamp: u32, payload: &[u8]| -> Vec<u8> {
+                let mut packet = Vec::new();
+                encode_rtp_header_into(
+                    &RtpHeader {
+                        marker,
+                        payload_type: crate::voip::rtp::RTP_PAYLOAD_TYPE_H264,
+                        sequence_number,
+                        timestamp,
+                        ssrc: 0x5566_7788,
+                        extension_word: None,
+                        video_extension: None,
+                    },
+                    &mut packet,
+                );
+                packet[0] |= 0x20;
+                packet.extend_from_slice(payload);
+                packet
+            };
+        let invalid = {
+            let mut payload = vec![0x65, 0x88, 0x99, 0x00];
+            payload.extend_from_slice(&[0, 0, 0, 0]);
+            payload
+        };
+        let delta = [0x41, 0x80, 0x11, 0x22];
+        let _ = rx.reassemble(vec![Released {
+            packet: plain(1, true, 90_000, &[0x65, 0x88, 0x11, 0x22, 0, 0, 0, 4]),
+            rebuilt: false,
+            after_gap: false,
+        }]);
+        let _ = rx.take_tainted_timestamps();
+        // The first packet after a gap has invalid padding and is discarded. The loss mark must
+        // carry to the next valid packet and the dropped packet itself must be counted/tainted.
+        let out = rx.reassemble(vec![
+            Released {
+                packet: plain(2, false, 90_001, &invalid),
+                rebuilt: false,
+                after_gap: true,
+            },
+            Released {
+                packet: plain(
+                    3,
+                    true,
+                    90_002,
+                    &[delta[0], delta[1], delta[2], delta[3], 0, 0, 0, 4],
+                ),
+                rebuilt: false,
+                after_gap: false,
+            },
+        ]);
+        assert_eq!(out.len(), 1, "the valid delta still reassembles");
+        let tainted = rx.take_tainted_timestamps();
+        assert!(tainted.contains(&90_001), "tainted={tainted:?}");
+        assert!(tainted.contains(&90_002), "tainted={tainted:?}");
+        assert!(rx.take_reassembly_stats().depacketizer.payload_unusable >= 1);
     }
 }

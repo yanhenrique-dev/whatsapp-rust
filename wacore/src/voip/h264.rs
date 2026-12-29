@@ -207,8 +207,10 @@ fn payload_needs_loss_taint(payload: &[u8]) -> bool {
     match nal_unit_type(payload) {
         NAL_TYPE_FU_A => match payload.get(1) {
             Some(header) if header & 0x80 != 0 => match header & 0x1f {
-                NAL_TYPE_IDR => first_mb_in_slice(&payload[1..]).is_some_and(|mb| mb > 0),
-                1 | 2 => true,
+                // A clean IDR slice must carry a decodable first_mb_in_slice == 0. A truncated
+                // slice header (None) or a later slice (Some(>0)) is not a recovery start.
+                NAL_TYPE_IDR => first_mb_in_slice(&payload[1..]) != Some(0),
+                1..=4 => true,
                 _ => false,
             },
             // A continuation without its start is already an orphan; either way the picture
@@ -218,7 +220,7 @@ fn payload_needs_loss_taint(payload: &[u8]) -> bool {
         NAL_TYPE_STAP_A => {
             let mut rest = &payload[1..];
             let mut has_vcl = false;
-            let mut has_idr = false;
+            let mut has_clean_idr = false;
             while rest.len() >= 2 {
                 let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
                 rest = &rest[2..];
@@ -230,14 +232,13 @@ fn payload_needs_loss_taint(payload: &[u8]) -> bool {
                 let unit = nal_unit_type(nal);
                 if matches!(unit, 1..=5) {
                     has_vcl = true;
-                    has_idr |=
-                        unit == NAL_TYPE_IDR && first_mb_in_slice(nal).is_none_or(|mb| mb == 0);
+                    has_clean_idr |= unit == NAL_TYPE_IDR && first_mb_in_slice(nal) == Some(0);
                 }
             }
-            has_vcl && !has_idr
+            has_vcl && !has_clean_idr
         }
-        1 | 2 => true,
-        NAL_TYPE_IDR => first_mb_in_slice(payload).is_some_and(|mb| mb > 0),
+        1..=4 => true,
+        NAL_TYPE_IDR => first_mb_in_slice(payload) != Some(0),
         // Parameter sets and SEI carry no decoded reference.
         _ => false,
     }
@@ -261,6 +262,13 @@ pub fn au_is_keyframe(au: &[u8]) -> bool {
 /// avoids handing the decoder dependent frames it can't decode yet.
 pub fn au_has_idr(au: &[u8]) -> bool {
     split_annexb(au).any(|nal| nal_unit_type(nal) == NAL_TYPE_IDR)
+}
+
+/// True when an AU carries a decodable IDR slice (type 5 with a valid slice header starting at
+/// macroblock 0). A truncated IDR NAL cannot restart the decoder and must not clear a loss gate.
+pub(crate) fn au_has_clean_idr(au: &[u8]) -> bool {
+    split_annexb(au)
+        .any(|nal| nal_unit_type(nal) == NAL_TYPE_IDR && first_mb_in_slice(nal) == Some(0))
 }
 
 /// True when the AU carries a coded picture slice (VCL NAL types 1 through 5). Parameter-set-only
@@ -705,6 +713,12 @@ impl H264Depacketizer {
         self.loss_before = true;
     }
 
+    /// Cancel a pending loss-before mark when the packet that revealed the gap failed
+    /// authentication and was not fed to the depacketizer.
+    pub(crate) fn cancel_loss_before(&mut self) {
+        self.loss_before = false;
+    }
+
     /// Output timestamps of access units tainted since the previous call, oldest first.
     pub(crate) fn take_tainted_timestamps(&mut self) -> Vec<u32> {
         self.tainted.drain(..).collect()
@@ -799,6 +813,11 @@ impl H264Depacketizer {
         if nal.is_empty() {
             return;
         }
+        if nal_unit_type(nal) == NAL_TYPE_IDR && first_mb_in_slice(nal).is_none() {
+            self.stats.payload_unusable = self.stats.payload_unusable.saturating_add(1);
+            self.taint(timestamp);
+            return;
+        }
         if self.au_buf.len() + START_CODE.len() + nal.len() > H264_MAX_AU_BYTES {
             self.stats.nal_oversize_dropped = self.stats.nal_oversize_dropped.saturating_add(1);
             self.taint(timestamp);
@@ -811,6 +830,12 @@ impl H264Depacketizer {
     fn note_unusable_payload(&mut self, timestamp: u32) {
         self.stats.payload_unusable = self.stats.payload_unusable.saturating_add(1);
         self.taint(timestamp);
+    }
+
+    /// Record an authenticated video packet dropped before reaching the depacketizer (for example,
+    /// invalid RTP padding). It still breaks the current AU's chain and counts as unusable input.
+    pub(crate) fn note_dropped_packet(&mut self, timestamp: u32) {
+        self.note_unusable_payload(timestamp);
     }
 
     /// [`Self::push_with_time_offset`] for a packet without a media time offset.
@@ -852,8 +877,8 @@ impl H264Depacketizer {
         marker: bool,
     ) -> Option<(u32, Vec<u8>)> {
         self.last_packet_picture = None;
-        let loss_taints_current =
-            std::mem::take(&mut self.loss_before) && payload_needs_loss_taint(payload);
+        let had_loss_before = std::mem::take(&mut self.loss_before);
+        let loss_taints_current = had_loss_before && payload_needs_loss_taint(payload);
         // FU-A validation sits before picture selection, but its effects follow the
         // admission the open picture already gives this packet. The completed and
         // earlier discards below stay read-only, a rejected packet opens no picture,
@@ -964,6 +989,9 @@ impl H264Depacketizer {
             {
                 self.stats.packets_completed_timestamp =
                     self.stats.packets_completed_timestamp.saturating_add(1);
+                if had_loss_before {
+                    self.loss_before = true;
+                }
                 return self.pop_ready();
             }
             let mut order = cur.order(timestamp, offset_ms);
@@ -1020,6 +1048,9 @@ impl H264Depacketizer {
                 _ => {
                     self.stats.packets_stale_timestamp =
                         self.stats.packets_stale_timestamp.saturating_add(1);
+                    if had_loss_before {
+                        self.loss_before = true;
+                    }
                     return self.pop_ready();
                 }
             }
@@ -1054,6 +1085,9 @@ impl H264Depacketizer {
                             &mut self.stats.packets_stale_timestamp
                         };
                         *counter = counter.saturating_add(1);
+                        if had_loss_before {
+                            self.loss_before = true;
+                        }
                         return self.pop_ready();
                     }
                 },
@@ -3606,5 +3640,75 @@ mod tests {
         );
         d.reset();
         assert!(d.take_tainted_timestamps().is_empty());
+    }
+    #[test]
+    fn payload_loss_taint_classifies_clean_idr_and_truncated_or_dependent_payloads() {
+        // Clean single IDR (first_mb_in_slice == 0) and parameter-set-only payloads are allowed.
+        assert!(!payload_needs_loss_taint(&[0x65, 0x80, 0x01]));
+        assert!(!payload_needs_loss_taint(&[0x67, 0x42, 0x00, 0x1e]));
+        assert!(!payload_needs_loss_taint(&[0x68, 0xce, 0x3c, 0x80]));
+        // Truncated IDR: no decodable first_mb_in_slice, so it cannot clear a gate.
+        assert!(payload_needs_loss_taint(&[0x65]));
+        assert!(payload_needs_loss_taint(&[0x65, 0x00]));
+        // FU-A IDR: clean start is acceptable; continuation or later slice is not.
+        assert!(!payload_needs_loss_taint(&[0x7c, 0x85, 0x80, 0x11]));
+        assert!(payload_needs_loss_taint(&[0x7c, 0x85]));
+        assert!(payload_needs_loss_taint(&[0x7c, 0x85, 0x40, 0x11]));
+        assert!(payload_needs_loss_taint(&[0x7c, 0x05, 0x80, 0x11]));
+        // Delta slices and data-partition types 3/4 are dependent after a loss.
+        for unit in [0x41u8, 0x61, 0x81, 0xa1] {
+            assert!(payload_needs_loss_taint(&[unit, 0x80, 0x01]));
+        }
+        // STAP-A: parameter sets only is metadata; SPS/PPS + clean IDR is recovery; truncated
+        // IDR or a delta inside STAP-A must be tainted.
+        let stap = |nals: &[&[u8]]| {
+            let mut out = vec![0x78];
+            for nal in nals {
+                out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+                out.extend_from_slice(nal);
+            }
+            out
+        };
+        let sps = [0x67, 0x42, 0x00, 0x1e];
+        let pps = [0x68, 0xce, 0x3c, 0x80];
+        let idr = [0x65, 0x80, 0x11];
+        let truncated_idr = [0x65];
+        let delta = [0x41, 0x80, 0x11];
+        assert!(!payload_needs_loss_taint(&stap(&[&sps, &pps])));
+        assert!(!payload_needs_loss_taint(&stap(&[&sps, &pps, &idr])));
+        assert!(payload_needs_loss_taint(&stap(&[
+            &sps,
+            &pps,
+            &truncated_idr
+        ])));
+        assert!(payload_needs_loss_taint(&stap(&[&sps, &pps, &delta])));
+    }
+
+    #[test]
+    fn truncated_idr_is_dropped_and_tainted_by_the_depacketizer() {
+        let mut d = H264Depacketizer::default();
+        let truncated = [0x00, 0x00, 0x00, 0x01, 0x65];
+        // Feed the truncated IDR as an Annex-B packet payload through the normal single-NAL path.
+        let out = d.push_with_time_offset(1, 900, None, &truncated[4..], true);
+        assert!(out.is_none());
+        assert!(d.take_tainted_timestamps().contains(&900));
+        assert_eq!(d.take_stats().payload_unusable, 1);
+    }
+
+    #[test]
+    fn loss_before_survives_a_discarded_stale_or_duplicate_packet() {
+        let mut d = H264Depacketizer::default();
+        let a = slice(0, 1);
+        assert!(d.push_with_time_offset(1, 1000, None, &a, true).is_some());
+        // A duplicate after a skipped gap is discarded without consuming the pending loss mark.
+        d.note_loss_before();
+        assert!(d.push_with_time_offset(1, 1000, None, &a, true).is_none());
+        // The next picture is still tainted by the gap that preceded the discarded packet.
+        assert!(
+            d.push_with_time_offset(2, 2000, None, &slice(0, 2), true)
+                .is_some()
+        );
+        let tainted = d.take_tainted_timestamps();
+        assert!(tainted.contains(&2000), "tainted={tainted:?}");
     }
 }
