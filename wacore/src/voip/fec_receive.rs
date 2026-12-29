@@ -73,6 +73,8 @@ pub struct Released {
     /// Rebuilt from a repair packet rather than received. Its piggybacked audio was never
     /// delivered, unlike a received packet's, which went on arrival.
     pub rebuilt: bool,
+    /// The first packet released after a gap was abandoned unrepaired.
+    pub after_gap: bool,
 }
 
 struct Held {
@@ -96,6 +98,8 @@ pub struct InboundFec {
     pending: VecDeque<(u64, Vec<u8>)>,
     /// Current gap hold in milliseconds; zero means the default [`HOLD_MS`].
     hold_ms: u64,
+    /// The next packet handed to reassembly follows an abandoned gap.
+    release_after_gap: bool,
     stats: InboundFecStats,
 }
 
@@ -233,12 +237,20 @@ impl InboundFec {
         self.remember(sequence, &packet);
         let Some(expected) = self.expected else {
             self.expected = Some(sequence.wrapping_add(1));
-            ready.push(Released { packet, rebuilt });
+            ready.push(Released {
+                packet,
+                rebuilt,
+                after_gap: false,
+            });
             return;
         };
         let ahead = distance(expected, sequence);
         if ahead == 0 {
-            ready.push(Released { packet, rebuilt });
+            ready.push(Released {
+                packet,
+                rebuilt,
+                after_gap: false,
+            });
             self.expected = Some(sequence.wrapping_add(1));
             self.drain(ready);
         } else if ahead < 0 {
@@ -256,11 +268,20 @@ impl InboundFec {
                 .stats
                 .packets_skipped
                 .saturating_add((ahead as u32).saturating_sub(self.held.len() as u32));
-            ready.extend(self.held.drain(..).map(|held| Released {
-                packet: held.packet,
-                rebuilt: held.rebuilt,
-            }));
-            ready.push(Released { packet, rebuilt });
+            let mut first = true;
+            for held in self.held.drain(..) {
+                ready.push(Released {
+                    packet: held.packet,
+                    rebuilt: held.rebuilt,
+                    after_gap: first,
+                });
+                first = false;
+            }
+            ready.push(Released {
+                packet,
+                rebuilt,
+                after_gap: first,
+            });
             self.expected = Some(sequence.wrapping_add(1));
         } else {
             let at = self
@@ -405,6 +426,7 @@ impl InboundFec {
             ready.push(Released {
                 packet: held.packet,
                 rebuilt: held.rebuilt,
+                after_gap: std::mem::take(&mut self.release_after_gap),
             });
             self.expected = Some(expected.wrapping_add(1));
         }
@@ -425,6 +447,7 @@ impl InboundFec {
             self.stats.gaps_skipped = self.stats.gaps_skipped.saturating_add(1);
             self.stats.packets_skipped = self.stats.packets_skipped.saturating_add(skipped);
             self.expected = Some(first);
+            self.release_after_gap = true;
             self.drain(ready);
         }
         while self

@@ -1398,6 +1398,12 @@ impl VideoPipeline {
         }
     }
 
+    /// Output timestamps of access units whose payload was proven incomplete or corrupt since
+    /// the previous call.
+    pub(crate) fn take_tainted_timestamps(&mut self) -> Vec<u32> {
+        self.depacketizer.take_tainted_timestamps()
+    }
+
     /// Outbound: packetize one Annex-B access unit and protect each RTP packet.
     ///
     /// With FEC configured the result also holds repair packets, payload type
@@ -1800,6 +1806,7 @@ impl VideoPipeline {
         for Released {
             packet: plain,
             rebuilt,
+            after_gap,
         } in packets
         {
             let (Some(header), Some(header_len)) =
@@ -1814,6 +1821,9 @@ impl VideoPipeline {
             }
             if rebuilt && let Some(audio) = audio {
                 self.recovered_audio.push(audio);
+            }
+            if after_gap {
+                self.depacketizer.note_loss_before();
             }
             self.depacketize(&plain, &header, &payload, &mut completed);
         }
@@ -2643,11 +2653,13 @@ mod tests {
         rx.reassemble(vec![Released {
             packet: carrier.clone(),
             rebuilt: false,
+            after_gap: false,
         }]);
         assert!(rx.take_recovered_audio().is_empty());
         rx.reassemble(vec![Released {
             packet: carrier,
             rebuilt: true,
+            after_gap: false,
         }]);
         assert_eq!(rx.take_recovered_audio(), vec![audio.to_vec()]);
     }
@@ -4637,6 +4649,7 @@ mod tests {
         let released = |packet: Vec<u8>| Released {
             packet,
             rebuilt: false,
+            after_gap: false,
         };
 
         let mut expected_au = vec![0x00, 0x00, 0x00, 0x01];

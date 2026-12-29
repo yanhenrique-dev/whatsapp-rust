@@ -200,6 +200,49 @@ fn find_start_code(data: &[u8], from: usize) -> Option<StartCode> {
     None
 }
 
+/// Whether a packet arriving after a skipped sequence gap makes its picture dependent on the
+/// missing packet. A clean IDR or parameter-set start is allowed to recover immediately; a
+/// continuation, later slice, or delta picture cannot be trusted.
+fn payload_needs_loss_taint(payload: &[u8]) -> bool {
+    match nal_unit_type(payload) {
+        NAL_TYPE_FU_A => match payload.get(1) {
+            Some(header) if header & 0x80 != 0 => match header & 0x1f {
+                NAL_TYPE_IDR => first_mb_in_slice(&payload[1..]).is_some_and(|mb| mb > 0),
+                1 | 2 => true,
+                _ => false,
+            },
+            // A continuation without its start is already an orphan; either way the picture
+            // cannot be complete.
+            _ => true,
+        },
+        NAL_TYPE_STAP_A => {
+            let mut rest = &payload[1..];
+            let mut has_vcl = false;
+            let mut has_idr = false;
+            while rest.len() >= 2 {
+                let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+                rest = &rest[2..];
+                if len == 0 || len > rest.len() {
+                    return true;
+                }
+                let (nal, tail) = rest.split_at(len);
+                rest = tail;
+                let unit = nal_unit_type(nal);
+                if matches!(unit, 1..=5) {
+                    has_vcl = true;
+                    has_idr |=
+                        unit == NAL_TYPE_IDR && first_mb_in_slice(nal).is_none_or(|mb| mb == 0);
+                }
+            }
+            has_vcl && !has_idr
+        }
+        1 | 2 => true,
+        NAL_TYPE_IDR => first_mb_in_slice(payload).is_some_and(|mb| mb > 0),
+        // Parameter sets and SEI carry no decoded reference.
+        _ => false,
+    }
+}
+
 /// True when the AU contains an IDR slice or parameter set — the points a
 /// decoder can (re)sync from. Use [`au_has_idr`] instead to gate a *resume*
 /// after loss: a parameter-set-only AU is a sync marker but not a decodable
@@ -441,6 +484,10 @@ fn fragment_nal(nal: &[u8], out: &mut PacketizedAu) {
 /// pathological loss can't grow it without bound.
 const H264_MAX_READY_AUS: usize = 4;
 
+/// Output timestamps of tainted access units remembered for the engine to consume. Bounded so a
+/// peer cannot grow it without limit; recovery clears everything older than the clean IDR.
+const H264_TAINT_MEMORY: usize = 512;
+
 /// What [`H264Depacketizer`] did with its input since the last
 /// [`H264Depacketizer::take_stats`], one counter per way a picture can fail to
 /// come out of it.
@@ -629,6 +676,12 @@ pub struct H264Depacketizer {
     last_packet_picture: Option<u32>,
     /// AUs completed but not yet returned, paired with their output timestamps.
     ready: std::collections::VecDeque<(u32, Vec<u8>)>,
+    /// Output timestamps of access units whose payload was proven incomplete or corrupt. Taken
+    /// by the caller on each receive tick so playout can withhold broken pictures.
+    tainted: std::collections::VecDeque<u32>,
+    /// A sequence gap preceded the next pushed packet. Used to taint a continuation or a
+    /// dependent picture without rejecting a clean IDR that starts recovery after the gap.
+    loss_before: bool,
     /// Survives [`Self::reset`]: a reset discards reassembly state, not the
     /// account of what happened to earlier input.
     stats: H264DepacketizerStats,
@@ -643,6 +696,33 @@ impl H264Depacketizer {
         self.last_completed = None;
         self.last_packet_picture = None;
         self.ready.clear();
+        self.tainted.clear();
+        self.loss_before = false;
+    }
+
+    /// Remember that a sequence gap preceded the next packet to push.
+    pub(crate) fn note_loss_before(&mut self) {
+        self.loss_before = true;
+    }
+
+    /// Output timestamps of access units tainted since the previous call, oldest first.
+    pub(crate) fn take_tainted_timestamps(&mut self) -> Vec<u32> {
+        self.tainted.drain(..).collect()
+    }
+
+    fn taint(&mut self, timestamp: u32) {
+        if self.tainted.contains(&timestamp) {
+            return;
+        }
+        if self.tainted.len() == H264_TAINT_MEMORY {
+            self.tainted.pop_front();
+        }
+        self.tainted.push_back(timestamp);
+    }
+
+    fn current_timestamp(&self, fallback: u32) -> u32 {
+        self.au_picture
+            .map_or(fallback, |picture| picture.output_timestamp())
     }
 
     /// Whether a [`Self::reset`] now would discard input: a partial access
@@ -659,7 +739,9 @@ impl H264Depacketizer {
 
     fn queue_ready(&mut self, timestamp: u32, au: Vec<u8>) {
         if self.ready.len() >= H264_MAX_READY_AUS {
-            self.ready.pop_front();
+            if let Some((evicted, _)) = self.ready.pop_front() {
+                self.taint(evicted);
+            }
             self.stats.access_units_evicted = self.stats.access_units_evicted.saturating_add(1);
         }
         self.ready.push_back((timestamp, au));
@@ -685,7 +767,8 @@ impl H264Depacketizer {
         if self.au_buf.is_empty() {
             return;
         }
-        self.drop_partial_fu(FuDrop::Unterminated);
+        let current = self.current_timestamp(timestamp);
+        self.drop_partial_fu(FuDrop::Unterminated, current);
         let completed = self
             .au_picture
             .take()
@@ -697,7 +780,7 @@ impl H264Depacketizer {
 
     /// A lost end-fragment leaves a stale partial NAL; drop it rather than
     /// splice its bytes into the next NAL.
-    fn drop_partial_fu(&mut self, reason: FuDrop) {
+    fn drop_partial_fu(&mut self, reason: FuDrop, timestamp: u32) {
         if self.fu_active {
             let counter = match reason {
                 FuDrop::SequenceGap => &mut self.stats.fu_dropped_sequence_gap,
@@ -706,25 +789,28 @@ impl H264Depacketizer {
                 FuDrop::Oversize => &mut self.stats.nal_oversize_dropped,
             };
             *counter = counter.saturating_add(1);
+            self.taint(timestamp);
         }
         self.fu_buf.clear();
         self.fu_active = false;
     }
 
-    fn append_nal(&mut self, nal: &[u8]) {
+    fn append_nal(&mut self, nal: &[u8], timestamp: u32) {
         if nal.is_empty() {
             return;
         }
         if self.au_buf.len() + START_CODE.len() + nal.len() > H264_MAX_AU_BYTES {
             self.stats.nal_oversize_dropped = self.stats.nal_oversize_dropped.saturating_add(1);
+            self.taint(timestamp);
             return;
         }
         self.au_buf.extend_from_slice(&START_CODE);
         self.au_buf.extend_from_slice(nal);
     }
 
-    fn note_unusable_payload(&mut self) {
+    fn note_unusable_payload(&mut self, timestamp: u32) {
         self.stats.payload_unusable = self.stats.payload_unusable.saturating_add(1);
+        self.taint(timestamp);
     }
 
     /// [`Self::push_with_time_offset`] for a packet without a media time offset.
@@ -766,6 +852,8 @@ impl H264Depacketizer {
         marker: bool,
     ) -> Option<(u32, Vec<u8>)> {
         self.last_packet_picture = None;
+        let loss_taints_current =
+            std::mem::take(&mut self.loss_before) && payload_needs_loss_taint(payload);
         // FU-A validation sits before picture selection, but its effects follow the
         // admission the open picture already gives this packet. The completed and
         // earlier discards below stay read-only, a rejected packet opens no picture,
@@ -820,22 +908,24 @@ impl H264Depacketizer {
                     None => (rejected, false),
                 };
                 if fire {
+                    let current = self.current_timestamp(timestamp);
                     if close_at_marker {
                         if let Some(cur) = self.au_picture.as_mut()
                             && (seq.wrapping_sub(cur.last_seq) as i16) > 0
                         {
                             cur.last_seq = seq;
                         }
-                        self.drop_partial_fu(FuDrop::Unterminated);
+                        self.drop_partial_fu(FuDrop::Unterminated, current);
                         if marker {
                             self.complete_at_marker(timestamp, offset_ms, seq);
                         }
                     }
                     if rejected {
-                        self.note_unusable_payload();
+                        self.note_unusable_payload(current);
                     } else {
                         self.stats.fu_orphan_fragments =
                             self.stats.fu_orphan_fragments.saturating_add(1);
+                        self.taint(current);
                     }
                     return self.pop_ready();
                 }
@@ -909,7 +999,9 @@ impl H264Depacketizer {
                     };
                     // A timestamp boundary invalidates any partial FU, even when
                     // no complete NAL has reached the access-unit buffer yet.
-                    self.drop_partial_fu(FuDrop::TimestampBoundary);
+                    let cur_timestamp = cur.output_timestamp();
+                    self.drop_partial_fu(FuDrop::TimestampBoundary, cur_timestamp);
+                    self.taint(cur_timestamp);
                     if self.au_buf.is_empty() {
                         self.stats.access_units_empty =
                             self.stats.access_units_empty.saturating_add(1);
@@ -917,7 +1009,7 @@ impl H264Depacketizer {
                         self.stats.access_units_without_marker =
                             self.stats.access_units_without_marker.saturating_add(1);
                         let au = std::mem::take(&mut self.au_buf);
-                        self.queue_ready(cur.output_timestamp(), au);
+                        self.queue_ready(cur_timestamp, au);
                     }
                     self.last_completed = Some(cur);
                     self.au_picture = Some(next);
@@ -969,9 +1061,13 @@ impl H264Depacketizer {
             self.au_picture = Some(next);
         }
         self.last_packet_picture = self.au_picture.map(|picture| picture.output_timestamp());
+        if loss_taints_current {
+            self.taint(self.current_timestamp(timestamp));
+        }
         match nal_unit_type(payload) {
             NAL_TYPE_STAP_A => {
-                self.drop_partial_fu(FuDrop::Unterminated);
+                let current = self.current_timestamp(timestamp);
+                self.drop_partial_fu(FuDrop::Unterminated, current);
                 let mut rest = &payload[1..];
                 let mut appended = false;
                 let mut malformed = false;
@@ -990,16 +1086,17 @@ impl H264Depacketizer {
                         malformed = true;
                         continue;
                     }
-                    self.append_nal(nal);
+                    self.append_nal(nal, current);
                     appended = true;
                 }
                 // A header alone, a zero or lying length, an invalid inner NAL type, or a stray
                 // trailing byte: the packet carried something it could not deliver.
                 if malformed || !appended || !rest.is_empty() {
-                    self.note_unusable_payload();
+                    self.note_unusable_payload(current);
                 }
             }
             NAL_TYPE_FU_A if payload.len() >= 2 => {
+                let current = self.current_timestamp(timestamp);
                 let fu_header = payload[1];
                 let start = fu_header & 0x80 != 0;
                 let end = fu_header & 0x40 != 0;
@@ -1007,11 +1104,11 @@ impl H264Depacketizer {
                 // RFC 6184 §5.8: S and E MUST NOT both be set in the same FU header, and the
                 // fragmented NAL unit type must be a single NAL unit type (1..=23).
                 if (start && end) || !is_single_nal_type(fu_type) {
-                    self.drop_partial_fu(FuDrop::Unterminated);
-                    self.note_unusable_payload();
+                    self.drop_partial_fu(FuDrop::Unterminated, current);
+                    self.note_unusable_payload(current);
                 } else {
                     if start {
-                        self.drop_partial_fu(FuDrop::Unterminated);
+                        self.drop_partial_fu(FuDrop::Unterminated, current);
                         self.fu_active = true;
                         self.fu_buf.push((payload[0] & 0xe0) | fu_type);
                     } else if self.fu_active {
@@ -1019,22 +1116,22 @@ impl H264Depacketizer {
                             // A lost (or reordered) fragment: the bytes on hand no longer
                             // form a prefix of the NAL, so emitting them would hand the
                             // decoder a truncated slice. Drop the partial instead.
-                            self.drop_partial_fu(FuDrop::SequenceGap);
+                            self.drop_partial_fu(FuDrop::SequenceGap, current);
                         } else if self.fu_buf.first().is_none_or(|b| b & 0x1f != fu_type) {
                             // Continuation fragment disagrees with the start fragment's NAL type.
-                            self.drop_partial_fu(FuDrop::Unterminated);
+                            self.drop_partial_fu(FuDrop::Unterminated, current);
                         }
                     }
                     if self.fu_active {
                         self.fu_next_seq = seq.wrapping_add(1);
                         if self.fu_buf.len() + payload.len() - 2 > H264_MAX_AU_BYTES {
-                            self.drop_partial_fu(FuDrop::Oversize);
+                            self.drop_partial_fu(FuDrop::Oversize, current);
                         } else {
                             self.fu_buf.extend_from_slice(&payload[2..]);
                             if end {
                                 let nal = std::mem::take(&mut self.fu_buf);
                                 self.fu_active = false;
-                                self.append_nal(&nal);
+                                self.append_nal(&nal, current);
                                 self.fu_buf = nal; // reuse the allocation
                                 self.fu_buf.clear();
                             }
@@ -1044,16 +1141,21 @@ impl H264Depacketizer {
                         // lost: ignore it and wait for the next start bit.
                         self.stats.fu_orphan_fragments =
                             self.stats.fu_orphan_fragments.saturating_add(1);
+                        self.taint(current);
                     }
                 }
             }
             t if is_single_nal_type(t) => {
-                self.drop_partial_fu(FuDrop::Unterminated);
-                self.append_nal(payload);
+                let current = self.current_timestamp(timestamp);
+                self.drop_partial_fu(FuDrop::Unterminated, current);
+                self.append_nal(payload, current);
             }
             // Type 0 (empty/garbage), a truncated FU-A and unsupported aggregation types are
             // ignored.
-            _ => self.note_unusable_payload(),
+            _ => {
+                let current = self.current_timestamp(timestamp);
+                self.note_unusable_payload(current);
+            }
         }
         if marker {
             self.complete_at_marker(timestamp, offset_ms, seq);
@@ -3423,5 +3525,86 @@ mod tests {
         assert_eq!(out.len(), 2, "AUD-less groups must frame after the reset");
         assert_eq!(out[1], group, "the cut lands on the second group's SPS");
         assert_eq!(s.finish(), Some(group));
+    }
+    #[test]
+    fn depacketizer_taints_every_integrity_loss_and_clears_on_reset() {
+        // A closed AU whose marker never arrived: without_marker + taint at its output timestamp.
+        let mut d = H264Depacketizer::default();
+        let a = slice(0, 1);
+        assert!(d.push_with_time_offset(1, 100, None, &a, false).is_none());
+        assert!(
+            d.push_with_time_offset(2, 200, None, &slice(0, 2), true)
+                .is_some()
+        );
+        assert!(d.take_tainted_timestamps().contains(&100));
+        assert_eq!(d.take_stats().access_units_without_marker, 1);
+
+        // A timestamp boundary drops a partial FU and taints the previous AU.
+        let mut d = H264Depacketizer::default();
+        assert!(
+            d.push_with_time_offset(1, 300, None, &[0x7c, 0x81, 1, 2], false)
+                .is_none()
+        );
+        let _ = d.push_with_time_offset(2, 400, None, &slice(0, 1), true);
+        assert!(d.take_tainted_timestamps().contains(&300));
+        assert_eq!(d.take_stats().fu_dropped_timestamp_boundary, 1);
+
+        // An unterminated partial FU taints the AU that completes at its marker.
+        let mut d = H264Depacketizer::default();
+        assert!(
+            d.push_with_time_offset(1, 500, None, &[0x7c, 0x81, 1, 2], false)
+                .is_none()
+        );
+        let out = d.push_with_time_offset(2, 500, None, &slice(0, 3), true);
+        assert!(out.is_some());
+        assert!(d.take_tainted_timestamps().contains(&500));
+        assert_eq!(d.take_stats().fu_dropped_unterminated, 1);
+
+        // An orphan continuation fragment taints its timestamp even with no RTP gap.
+        let mut d = H264Depacketizer::default();
+        assert!(
+            d.push_with_time_offset(1, 600, None, &[0x7c, 0x41, 1, 2], true)
+                .is_none()
+        );
+        assert!(d.take_tainted_timestamps().contains(&600));
+        assert_eq!(d.take_stats().fu_orphan_fragments, 1);
+
+        // An unusable payload taints its timestamp.
+        let mut d = H264Depacketizer::default();
+        assert!(
+            d.push_with_time_offset(1, 700, None, &[0x00, 0x01], true)
+                .is_none()
+        );
+        assert!(d.take_tainted_timestamps().contains(&700));
+        assert_eq!(d.take_stats().payload_unusable, 1);
+
+        // Evicting ready AUs taints the dropped timestamps.
+        let mut d = H264Depacketizer::default();
+        for ts in 0..(H264_MAX_READY_AUS as u32 + 2) {
+            d.queue_ready(ts, vec![0]);
+        }
+        assert_eq!(d.take_tainted_timestamps(), vec![0, 1]);
+        assert_eq!(d.take_stats().access_units_evicted, 2);
+
+        // Pure duplicate packets do not taint.
+        let mut d = H264Depacketizer::default();
+        let p = slice(0, 1);
+        assert!(d.push_with_time_offset(1, 800, None, &p, true).is_some());
+        assert!(d.push_with_time_offset(1, 800, None, &p, true).is_none());
+        assert!(d.take_tainted_timestamps().is_empty());
+        assert_eq!(d.take_stats().packets_completed_timestamp, 1);
+
+        // Reset clears pending taint.
+        assert!(
+            d.push_with_time_offset(2, 900, None, &[0x7c, 0x41, 1, 2], true)
+                .is_none()
+        );
+        assert!(!d.take_tainted_timestamps().is_empty());
+        assert!(
+            d.push_with_time_offset(3, 1000, None, &[0x7c, 0x41, 1, 2], true)
+                .is_none()
+        );
+        d.reset();
+        assert!(d.take_tainted_timestamps().is_empty());
     }
 }

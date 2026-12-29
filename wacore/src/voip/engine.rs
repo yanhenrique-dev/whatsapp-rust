@@ -1135,9 +1135,16 @@ struct VideoPlaneState {
     /// withheld from the sink until a clean IDR restarts it, so consumers never paint concealment
     /// artefacts as if they were received video.
     discontinuous: bool,
+    /// Recent output timestamps of inbound pictures that were tainted by loss or a
+    /// depacketizer drop. Bounded; consumed per AU by `play_out_video`.
+    tainted_timestamps: VecDeque<u32>,
     /// Our latest video packets as they went on the wire, for the peer's NACKs.
     sent: SentVideoHistory,
 }
+
+/// How many tainted output timestamps a plane remembers: well past the pictures a recoverable
+/// gap affects and old entries are pruned when a clean IDR restarts the decoder.
+const TAINTED_VIDEO_TIMESTAMPS: usize = 512;
 
 /// How many of our latest video packets are kept for retransmission: a second or more of video at
 /// the rates a call sends, which is longer than a NACK takes to come back over any path a call
@@ -1277,15 +1284,48 @@ impl VideoPlaneState {
         self.peer_keyframe_pending = None;
         self.inbound_gap_timestamp = None;
         self.discontinuous = false;
+        self.tainted_timestamps.clear();
     }
 
-    /// A broken reference chain withholds dependent pictures until the peer sends a clean IDR.
-    fn note_reassembly_loss(&mut self, stats: &VideoReassemblyStats) {
-        if stats.fec.gaps_skipped > 0
-            || stats.depacketizer.fu_dropped_sequence_gap > 0
-            || stats.ssrc_switch_partial_dropped > 0
-        {
+    /// Fold the pipeline's per-AU taint marks into this plane and flag any unrepaired reassembly
+    /// loss. Returns whether new loss was observed so the caller can request a keyframe.
+    fn note_reassembly_loss(&mut self, stats: &VideoReassemblyStats) -> bool {
+        if stats.ssrc_switches > 0 {
+            // The peer renumbered SSRCs: timestamps from the retired stream key a different
+            // picture space and must not taint the new stream.
+            self.tainted_timestamps.clear();
+        }
+        let tainted = self.pipe.take_tainted_timestamps();
+        let had_taint = if tainted.is_empty() {
+            false
+        } else {
+            for timestamp in tainted {
+                if !self.tainted_timestamps.contains(&timestamp) {
+                    if self.tainted_timestamps.len() == TAINTED_VIDEO_TIMESTAMPS {
+                        self.tainted_timestamps.pop_front();
+                    }
+                    self.tainted_timestamps.push_back(timestamp);
+                }
+            }
+            true
+        };
+        let lost = had_taint || video_reassembly_lost(stats);
+        if lost {
             self.discontinuous = true;
+        }
+        lost
+    }
+
+    fn take_tainted(&mut self, timestamp: u32) -> bool {
+        if let Some(index) = self
+            .tainted_timestamps
+            .iter()
+            .position(|&tainted| tainted == timestamp)
+        {
+            self.tainted_timestamps.remove(index);
+            true
+        } else {
+            false
         }
     }
 
@@ -1330,7 +1370,24 @@ fn device_orientation_as_frame_rotation(device_orientation: u8) -> u8 {
     VideoOrientation::from_signaling(device_orientation).map_or(0, VideoOrientation::frame_rotation)
 }
 
-/// Hand completed pictures to the application, noting a keyframe that ends a loss.
+/// Whether reassembly counters name an unrepaired loss that breaks the reference chain.
+fn video_reassembly_lost(stats: &VideoReassemblyStats) -> bool {
+    let d = &stats.depacketizer;
+    stats.fec.gaps_skipped > 0
+        || stats.ssrc_switch_partial_dropped > 0
+        || d.access_units_without_marker > 0
+        || d.access_units_empty > 0
+        || d.access_units_evicted > 0
+        || d.fu_dropped_sequence_gap > 0
+        || d.fu_dropped_timestamp_boundary > 0
+        || d.fu_dropped_unterminated > 0
+        || d.fu_orphan_fragments > 0
+        || d.nal_oversize_dropped > 0
+        || d.payload_unusable > 0
+}
+
+/// Hand completed pictures to the application, withholding tainted or dependent pictures until a
+/// clean IDR restarts the decoder.
 fn play_out_video(
     outbox: &mut VecDeque<Output>,
     v: &mut VideoPlaneState,
@@ -1338,25 +1395,44 @@ fn play_out_video(
     peer_orientation: u8,
 ) {
     for (timestamp, au, orientation) in completed {
+        let tainted = v.take_tainted(timestamp);
         let keyframe = au_is_keyframe(&au);
         // Parameter sets are sync metadata, not a repaired picture.
         let idr = au_has_idr(&au);
-        if keyframe
-            && idr
-            && v.inbound_gap_timestamp
-                .is_none_or(|gap| (timestamp.wrapping_sub(gap) as i32) > 0)
-        {
-            v.peer_keyframe_pending = None;
-            v.inbound_gap_timestamp = None;
-        }
-        if v.discontinuous {
+        let has_vcl = au_has_vcl(&au);
+        if tainted {
+            if has_vcl {
+                v.discontinuous = true;
+                if v.inbound_gap_timestamp.is_none() {
+                    v.inbound_gap_timestamp = Some(timestamp);
+                }
+                continue;
+            }
+        } else if v.discontinuous {
             if idr {
+                let post_gap = v
+                    .inbound_gap_timestamp
+                    .is_none_or(|gap| (timestamp.wrapping_sub(gap) as i32) >= 0);
+                if !post_gap {
+                    continue;
+                }
                 v.discontinuous = false;
-            } else if au_has_vcl(&au) {
+                v.peer_keyframe_pending = None;
+                v.inbound_gap_timestamp = None;
+                v.tainted_timestamps
+                    .retain(|&tainted| (tainted.wrapping_sub(timestamp) as i32) > 0);
+            } else if has_vcl {
                 // A picture that references the broken chain would make a consumer's decoder
                 // conceal missing pixels and paint them as received video.
                 continue;
             }
+        } else if keyframe
+            && idr
+            && v.inbound_gap_timestamp
+                .is_none_or(|gap| (timestamp.wrapping_sub(gap) as i32) >= 0)
+        {
+            v.peer_keyframe_pending = None;
+            v.inbound_gap_timestamp = None;
         }
         outbox.push_back(Output::VideoPlayout(VideoFrame {
             data: au,
@@ -1508,6 +1584,7 @@ fn make_video_plane(
         peer_keyframe_pending: None,
         inbound_gap_timestamp: None,
         discontinuous: false,
+        tainted_timestamps: VecDeque::new(),
         sent: SentVideoHistory::default(),
     })
 }
@@ -2479,6 +2556,7 @@ impl CallEngine {
                 v.peer_keyframe_pending = None;
                 v.inbound_gap_timestamp = None;
                 v.discontinuous = false;
+                v.tainted_timestamps.clear();
             }
             if !rekeyed {
                 return false;
@@ -3940,6 +4018,7 @@ impl CallEngine {
             let mut video_lost = 0u16;
             // What reassembly did with the packet, folded in once the media borrow ends.
             let mut reassembly = None;
+            let mut reassembly_loss = false;
             // The clear extension identifies an audio arrival even when its tag fails.
             // Pure video must not keep the audio watchdog alive.
             if audio_carrier {
@@ -3950,7 +4029,7 @@ impl CallEngine {
                 Some(v) if v.active => match v.pipe.unprotect_video_packet_held(pkt, now) {
                     Ok((header, completed, audio, received_payload_len)) => {
                         let stats = v.pipe.take_reassembly_stats();
-                        v.note_reassembly_loss(&stats);
+                        reassembly_loss = v.note_reassembly_loss(&stats);
                         reassembly = Some(stats);
                         if v.pipe.inbound_ssrc() == Some(header.ssrc) {
                             v.reception.observe(
@@ -4016,7 +4095,6 @@ impl CallEngine {
             // A loss the peer's repair packets may still fill is not yet a missing picture: ask for
             // a keyframe only once a gap is given up on. Asking on every lost packet had the peer
             // sending keyframes -- its largest pictures -- into the very loss that triggered them.
-            let unrepaired = reassembly.is_some_and(|r| r.fec.gaps_skipped > 0);
             if let Some(reassembly) = reassembly {
                 fold_video_reassembly(&mut self.media_stats, &reassembly);
             }
@@ -4027,7 +4105,7 @@ impl CallEngine {
                     .video_rtp_lost
                     .saturating_add(u32::from(video_lost));
             }
-            if unrepaired {
+            if reassembly_loss {
                 // A missing reference picture can damage later frames without a decoder error.
                 // Recover through the same coalesced path as the application's requests.
                 self.request_peer_keyframe(now, KeyframeUrgency::Coalesced);
@@ -4068,6 +4146,7 @@ impl CallEngine {
             // just as its video does.
             let mut piggybacked = None;
             let mut repaired = None;
+            let mut repaired_loss = false;
             match m.pipe.unprotect_auxiliary(pkt) {
                 Ok((_, mut payload)) => {
                     self.media_stats.auxiliary_rtp_authenticated = self
@@ -4095,7 +4174,7 @@ impl CallEngine {
                                 v.reception.count_payload(media_ssrc, payload_bytes, now);
                             }
                             let stats = v.pipe.take_reassembly_stats();
-                            v.note_reassembly_loss(&stats);
+                            repaired_loss = v.note_reassembly_loss(&stats);
                             fold_recovered_video(v, &mut self.media_stats);
                             play_out_video(
                                 &mut self.outbox,
@@ -4120,11 +4199,10 @@ impl CallEngine {
                 }
                 _ => {}
             }
-            let unrepaired = repaired.is_some_and(|r| r.fec.gaps_skipped > 0);
             if let Some(repaired) = repaired {
                 fold_video_reassembly(&mut self.media_stats, &repaired);
             }
-            if unrepaired {
+            if repaired_loss {
                 self.request_peer_keyframe(now, KeyframeUrgency::Coalesced);
             }
             self.play_recovered_audio(now, piggybacked.as_deref());
@@ -4211,11 +4289,11 @@ impl CallEngine {
         let completed = v.pipe.poll_video_hold(now);
         fold_recovered_video(v, &mut self.media_stats);
         let reassembly = v.pipe.take_reassembly_stats();
-        v.note_reassembly_loss(&reassembly);
+        let loss = v.note_reassembly_loss(&reassembly);
         play_out_video(&mut self.outbox, v, completed, self.peer_video_orientation);
         fold_video_reassembly(&mut self.media_stats, &reassembly);
         self.play_recovered_audio(now, None);
-        if reassembly.fec.gaps_skipped > 0 {
+        if loss {
             self.request_peer_keyframe(now, KeyframeUrgency::Coalesced);
         }
     }
@@ -12976,6 +13054,387 @@ mod tests {
         assert_eq!(eng.media_stats().peer_keyframe_requests, 2);
     }
 
+    /// A synthetic multi-slice IDR: SPS/PPS in one STAP-A packet, then two fragmented IDR slices.
+    fn multi_slice_idr_au() -> Vec<u8> {
+        fn slice_nal(first_mb: u8, len: usize) -> Vec<u8> {
+            let mut nal = vec![0x65, first_mb];
+            nal.extend((0..len.saturating_sub(2)).map(|i| (i % 251) as u8));
+            nal
+        }
+        let mut au = Vec::new();
+        for n in [
+            vec![0x67, 0x42, 0x00, 0x1e],
+            vec![0x68, 0xce, 0x3c, 0x80],
+            slice_nal(0x80, 1200), // first_mb = 0
+            slice_nal(0x40, 1200), // first_mb = 1
+        ] {
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(&n);
+        }
+        au
+    }
+
+    fn playout_frames(outputs: &[Output]) -> Vec<(u32, bool)> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                Output::VideoPlayout(frame) => Some((frame.timestamp, frame.keyframe)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_single_lost_delta_packet_withholds_deltas_and_requests_keyframe() {
+        use crate::voip::fec_receive::HOLD_MS;
+        let (mut eng, mut peer) = video_engine_with_inbound_stream();
+        let _ = drain(&mut eng);
+        let requests = eng.media_stats().peer_keyframe_requests;
+
+        // Lose one complete single-packet delta picture (a non-FU NAL).
+        let lost = peer.protect_video(&video_delta_au(50));
+        assert_eq!(lost.len(), 1);
+        // The next delta arrives behind the gap, is held, then withheld after the hold expires.
+        let next = peer.protect_video(&video_delta_au(50));
+        assert_eq!(next.len(), 1);
+        eng.handle_input(200, Input::RelayPacket(&next[0]));
+        eng.handle_input(200 + HOLD_MS, Input::Timeout);
+        let (outputs, _) = drain(&mut eng);
+        assert!(
+            playout_frames(&outputs).is_empty(),
+            "the delta behind an abandoned loss must not reach the sink"
+        );
+        assert_eq!(
+            eng.media_stats().peer_keyframe_requests,
+            requests + 1,
+            "an unrepaired non-FU loss asks through the coalesced path"
+        );
+
+        // Further deltas stay withheld until a clean IDR.
+        for _ in 0..2 {
+            for packet in peer.protect_video(&video_delta_au(50)) {
+                eng.handle_input(400, Input::RelayPacket(&packet));
+            }
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert!(playout_frames(&outputs).is_empty());
+
+        for packet in peer.protect_video(&video_au(100)) {
+            eng.handle_input(500, Input::RelayPacket(&packet));
+        }
+        let (outputs, _) = drain(&mut eng);
+        let frames = playout_frames(&outputs);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].1, "a clean IDR restarts the stream");
+
+        for packet in peer.protect_video(&video_delta_au(50)) {
+            eng.handle_input(600, Input::RelayPacket(&packet));
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert_eq!(playout_frames(&outputs).len(), 1);
+    }
+
+    #[test]
+    fn a_repair_packet_after_an_abandoned_gap_withholds_and_requests_keyframe() {
+        use crate::voip::fec::RTP_PAYLOAD_TYPE_VIDEO_FEC;
+        use crate::voip::fec_receive::HOLD_MS;
+        let (mut eng, mut peer) = video_engine_with_inbound_stream();
+        let _ = drain(&mut eng);
+        let requests = eng.media_stats().peer_keyframe_requests;
+
+        let _lost = peer.protect_video(&video_delta_au(50));
+        for packet in peer.protect_video(&video_delta_au(50)) {
+            eng.handle_input(200, Input::RelayPacket(&packet));
+        }
+        // A repair packet that cannot rebuild the missing picture arrives once the hold ran
+        // out; the expiration happens on the repair path.
+        let repair_payload = repair_for_video_stream(peer.send_ssrc());
+        let repair = peer_packet_carrying_audio(
+            RTP_PAYLOAD_TYPE_VIDEO_FEC,
+            0x0bad_f00d,
+            1,
+            &repair_payload,
+            &[],
+        );
+        eng.handle_input(200 + HOLD_MS, Input::RelayPacket(&repair));
+        let (outputs, _) = drain(&mut eng);
+        assert!(playout_frames(&outputs).is_empty());
+        assert_eq!(eng.media_stats().peer_keyframe_requests, requests + 1);
+
+        for packet in peer.protect_video(&video_au(100)) {
+            eng.handle_input(500, Input::RelayPacket(&packet));
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert_eq!(playout_frames(&outputs).len(), 1);
+    }
+
+    #[test]
+    fn incomplete_multi_slice_idr_cannot_clear_the_gate() {
+        use crate::voip::fec_receive::HOLD_MS;
+        let (mut eng, mut peer) = video_engine_with_inbound_stream();
+        let _ = drain(&mut eng);
+        let mut packets = peer.protect_video(&multi_slice_idr_au());
+        assert!(packets.len() >= 5, "got {} packets", packets.len());
+        // Drop a middle fragment of the first IDR slice; the second slice still completes the
+        // access unit with an IDR NAL, which the old gate wrongly accepted as recovery.
+        packets.remove(2);
+        for packet in &packets {
+            eng.handle_input(200, Input::RelayPacket(packet));
+        }
+        eng.handle_input(200 + HOLD_MS, Input::Timeout);
+        let (outputs, _) = drain(&mut eng);
+        assert!(
+            playout_frames(&outputs).is_empty(),
+            "an incomplete IDR must not reach the sink"
+        );
+
+        for packet in peer.protect_video(&video_delta_au(50)) {
+            eng.handle_input(400, Input::RelayPacket(&packet));
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert!(
+            playout_frames(&outputs).is_empty(),
+            "deltas after a tainted IDR stay withheld"
+        );
+
+        for packet in peer.protect_video(&video_au(100)) {
+            eng.handle_input(500, Input::RelayPacket(&packet));
+        }
+        let (outputs, _) = drain(&mut eng);
+        let frames = playout_frames(&outputs);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].1);
+    }
+
+    #[test]
+    fn a_clean_idr_does_not_release_a_later_tainted_delta_in_the_same_batch() {
+        let (mut eng, _peer) = video_engine_with_inbound_stream();
+        let _ = drain(&mut eng);
+        let v = eng.media.as_mut().unwrap().video.as_mut().unwrap();
+        v.discontinuous = true;
+        v.inbound_gap_timestamp = Some(1000);
+        v.tainted_timestamps.clear();
+        v.tainted_timestamps.push_back(4000);
+
+        let mut outbox = VecDeque::new();
+        play_out_video(
+            &mut outbox,
+            v,
+            vec![
+                (1000, video_au(100), None),
+                (4000, video_delta_au(100), None),
+            ],
+            0,
+        );
+        let frames: Vec<_> = outbox
+            .into_iter()
+            .filter_map(|output| match output {
+                Output::VideoPlayout(frame) => Some(frame),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].keyframe);
+        assert_eq!(frames[0].timestamp, 1000);
+        assert!(v.discontinuous, "the tainted delta keeps the gate closed");
+
+        let mut outbox = VecDeque::new();
+        play_out_video(
+            &mut outbox,
+            v,
+            vec![
+                (7000, video_au(100), None),
+                (8000, video_delta_au(100), None),
+            ],
+            0,
+        );
+        assert_eq!(
+            outbox
+                .iter()
+                .filter(|output| matches!(output, Output::VideoPlayout(_)))
+                .count(),
+            2
+        );
+        assert!(!v.discontinuous);
+    }
+
+    #[test]
+    fn a_clean_idr_at_or_after_the_gap_timestamp_recovers_the_stream() {
+        use crate::voip::fec_receive::HOLD_MS;
+        for at_gap in [true, false] {
+            let (mut eng, mut peer) = video_engine_with_inbound_stream();
+            let _ = drain(&mut eng);
+
+            // Drop one complete single-packet delta picture, creating a gap.
+            let _lost = peer.protect_video(&video_delta_au(50));
+            if at_gap {
+                // The clean IDR is the first packet after the gap, so its timestamp is exactly
+                // `inbound_gap_timestamp`; the gate must still open on it.
+                for packet in peer.protect_video(&video_au(100)) {
+                    eng.handle_input(200, Input::RelayPacket(&packet));
+                }
+                eng.handle_input(200 + HOLD_MS, Input::Timeout);
+                let (outputs, _) = drain(&mut eng);
+                let frames = playout_frames(&outputs);
+                assert_eq!(frames.len(), 1, "at_gap={at_gap}");
+                assert!(frames[0].1, "a clean IDR at the gap timestamp recovers");
+                let v = eng.media.as_ref().unwrap().video.as_ref().unwrap();
+                assert!(!v.discontinuous);
+                assert!(v.inbound_gap_timestamp.is_none());
+            } else {
+                for packet in peer.protect_video(&video_delta_au(50)) {
+                    eng.handle_input(200, Input::RelayPacket(&packet));
+                }
+                eng.handle_input(200 + HOLD_MS, Input::Timeout);
+                let _ = drain(&mut eng);
+                assert!(
+                    eng.media
+                        .as_ref()
+                        .unwrap()
+                        .video
+                        .as_ref()
+                        .unwrap()
+                        .discontinuous
+                );
+                for packet in peer.protect_video(&video_au(100)) {
+                    eng.handle_input(400, Input::RelayPacket(&packet));
+                }
+                let (outputs, _) = drain(&mut eng);
+                let frames = playout_frames(&outputs);
+                assert_eq!(frames.len(), 1);
+                assert!(frames[0].1, "a later clean IDR recovers");
+            }
+
+            for packet in peer.protect_video(&video_delta_au(50)) {
+                eng.handle_input(600, Input::RelayPacket(&packet));
+            }
+            let (outputs, _) = drain(&mut eng);
+            assert_eq!(playout_frames(&outputs).len(), 1, "at_gap={at_gap}");
+        }
+    }
+
+    #[test]
+    fn a_depacketizer_payload_loss_without_sequence_gap_gates_and_requests_keyframe() {
+        let (mut eng, mut peer) = video_engine_with_inbound_stream();
+        let _ = drain(&mut eng);
+        let requests = eng.media_stats().peer_keyframe_requests;
+
+        let bad = vec![0, 0, 0, 1, 0x00, 1, 2, 3];
+        let packets = peer.protect_video(&bad);
+        assert!(!packets.is_empty());
+        for packet in &packets {
+            eng.handle_input(200, Input::RelayPacket(packet));
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert!(playout_frames(&outputs).is_empty());
+        assert_eq!(
+            eng.media_stats().peer_keyframe_requests,
+            requests + 1,
+            "a depacketizer loss asks for a keyframe even with no skipped FEC gap"
+        );
+        assert_eq!(eng.media_stats().video_gaps_skipped, 0);
+
+        for packet in peer.protect_video(&video_delta_au(50)) {
+            eng.handle_input(300, Input::RelayPacket(&packet));
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert!(playout_frames(&outputs).is_empty());
+        for packet in peer.protect_video(&video_au(100)) {
+            eng.handle_input(400, Input::RelayPacket(&packet));
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert_eq!(playout_frames(&outputs).len(), 1);
+    }
+
+    #[test]
+    fn clean_video_and_duplicates_do_not_gate_or_request_keyframes() {
+        let (mut eng, mut peer) = video_engine_with_inbound_stream();
+        let _ = drain(&mut eng);
+        let requests = eng.media_stats().peer_keyframe_requests;
+
+        let mut first = Vec::new();
+        for _ in 0..3 {
+            let packets = peer.protect_video(&video_delta_au(50));
+            first = packets.clone();
+            for packet in &packets {
+                eng.handle_input(200, Input::RelayPacket(packet));
+            }
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert_eq!(playout_frames(&outputs).len(), 3);
+
+        // A pure replay of the same protected packets must not gate or ask.
+        for _ in 0..2 {
+            for packet in &first {
+                eng.handle_input(250, Input::RelayPacket(packet));
+            }
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert!(playout_frames(&outputs).is_empty());
+        assert_eq!(eng.media_stats().peer_keyframe_requests, requests);
+        {
+            let v = eng.media.as_ref().unwrap().video.as_ref().unwrap();
+            assert!(!v.discontinuous);
+            assert!(v.tainted_timestamps.is_empty());
+        }
+
+        for packet in peer.protect_video(&video_delta_au(50)) {
+            eng.handle_input(300, Input::RelayPacket(&packet));
+        }
+        let (outputs, _) = drain(&mut eng);
+        assert_eq!(playout_frames(&outputs).len(), 1);
+    }
+
+    #[test]
+    fn forget_and_rekey_clear_tainted_video_state() {
+        use crate::voip::fec_receive::HOLD_MS;
+        let (mut eng, mut peer) = video_engine_with_inbound_stream();
+        let _ = drain(&mut eng);
+        let _lost = peer.protect_video(&video_delta_au(50));
+        for packet in peer.protect_video(&video_delta_au(50)) {
+            eng.handle_input(200, Input::RelayPacket(&packet));
+        }
+        eng.handle_input(200 + HOLD_MS, Input::Timeout);
+        let _ = drain(&mut eng);
+        assert!(
+            eng.media
+                .as_ref()
+                .unwrap()
+                .video
+                .as_ref()
+                .unwrap()
+                .discontinuous
+        );
+
+        assert!(eng.rekey_recv(PEER_LID));
+        {
+            let v = eng.media.as_ref().unwrap().video.as_ref().unwrap();
+            assert!(!v.discontinuous);
+            assert!(v.inbound_gap_timestamp.is_none());
+            assert!(v.peer_keyframe_pending.is_none());
+            assert!(v.tainted_timestamps.is_empty());
+        }
+
+        let mut restarted = peer_video_pipe();
+        let bad = vec![0, 0, 0, 1, 0x00, 1, 2, 3];
+        for packet in restarted.protect_video(&bad) {
+            eng.handle_input(300, Input::RelayPacket(&packet));
+        }
+        let _ = drain(&mut eng);
+        {
+            let v = eng.media.as_ref().unwrap().video.as_ref().unwrap();
+            assert!(v.discontinuous);
+            assert!(!v.tainted_timestamps.is_empty());
+        }
+
+        eng.disable_video();
+        assert!(eng.enable_video());
+        let v = eng.media.as_ref().unwrap().video.as_ref().unwrap();
+        assert!(!v.discontinuous);
+        assert!(v.inbound_gap_timestamp.is_none());
+        assert!(v.tainted_timestamps.is_empty());
+    }
+
     /// A burst of gaps describing one loss costs one request, and the next is
     /// allowed once the interval has passed.
     #[test]
@@ -13873,8 +14332,8 @@ mod tests {
 
     /// A synthetic Annex-B AU with one large IDR NAL (forces FU-A fragmentation).
     fn video_au(nal_len: usize) -> Vec<u8> {
-        let mut au = vec![0, 0, 0, 1, 0x65];
-        au.extend((0..nal_len).map(|i| (i % 251) as u8));
+        let mut au = vec![0, 0, 0, 1, 0x65, 0x80];
+        au.extend((0..nal_len.saturating_sub(1)).map(|i| (i % 251) as u8));
         au
     }
 
