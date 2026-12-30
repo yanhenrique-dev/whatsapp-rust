@@ -200,6 +200,22 @@ fn find_start_code(data: &[u8], from: usize) -> Option<StartCode> {
     None
 }
 
+/// Minimum bytes of an IDR NAL that can carry a slice header: the NAL header,
+/// the `first_mb_in_slice` Exp-Golomb code and at least the next slice-header byte
+/// (`slice_type` / `pic_parameter_set_id`). `[0x65, 0x80]` only supplies the
+/// leading zero bit of `first_mb_in_slice` and cannot restart a decoder.
+const IDR_MIN_SLICE_HEADER_BYTES: usize = 3;
+
+fn is_clean_idr_nal(nal: &[u8]) -> bool {
+    nal.len() >= IDR_MIN_SLICE_HEADER_BYTES
+        && nal_unit_type(nal) == NAL_TYPE_IDR
+        && first_mb_in_slice(nal) == Some(0)
+}
+
+fn idr_has_decodable_slice_header(nal: &[u8]) -> bool {
+    nal.len() >= IDR_MIN_SLICE_HEADER_BYTES && first_mb_in_slice(nal).is_some()
+}
+
 /// Whether a packet arriving after a skipped sequence gap makes its picture dependent on the
 /// missing packet. A clean IDR or parameter-set start is allowed to recover immediately; a
 /// continuation, later slice, or delta picture cannot be trusted.
@@ -232,13 +248,13 @@ fn payload_needs_loss_taint(payload: &[u8]) -> bool {
                 let unit = nal_unit_type(nal);
                 if matches!(unit, 1..=5) {
                     has_vcl = true;
-                    has_clean_idr |= unit == NAL_TYPE_IDR && first_mb_in_slice(nal) == Some(0);
+                    has_clean_idr |= is_clean_idr_nal(nal);
                 }
             }
             has_vcl && !has_clean_idr
         }
         1..=4 => true,
-        NAL_TYPE_IDR => first_mb_in_slice(payload) != Some(0),
+        NAL_TYPE_IDR => !is_clean_idr_nal(payload),
         // Parameter sets and SEI carry no decoded reference.
         _ => false,
     }
@@ -267,8 +283,7 @@ pub fn au_has_idr(au: &[u8]) -> bool {
 /// True when an AU carries a decodable IDR slice (type 5 with a valid slice header starting at
 /// macroblock 0). A truncated IDR NAL cannot restart the decoder and must not clear a loss gate.
 pub(crate) fn au_has_clean_idr(au: &[u8]) -> bool {
-    split_annexb(au)
-        .any(|nal| nal_unit_type(nal) == NAL_TYPE_IDR && first_mb_in_slice(nal) == Some(0))
+    split_annexb(au).any(is_clean_idr_nal)
 }
 
 /// True when the AU carries a coded picture slice (VCL NAL types 1 through 5). Parameter-set-only
@@ -813,7 +828,7 @@ impl H264Depacketizer {
         if nal.is_empty() {
             return;
         }
-        if nal_unit_type(nal) == NAL_TYPE_IDR && first_mb_in_slice(nal).is_none() {
+        if nal_unit_type(nal) == NAL_TYPE_IDR && !idr_has_decodable_slice_header(nal) {
             self.stats.payload_unusable = self.stats.payload_unusable.saturating_add(1);
             self.taint(timestamp);
             return;
@@ -3682,6 +3697,31 @@ mod tests {
             &truncated_idr
         ])));
         assert!(payload_needs_loss_taint(&stap(&[&sps, &pps, &delta])));
+    }
+
+    #[test]
+    fn short_idr_without_slice_header_is_not_clean_and_recovers_on_a_valid_idr() {
+        let short = [0x65, 0x80];
+        assert_eq!(first_mb_in_slice(&short), Some(0));
+        assert!(!is_clean_idr_nal(&short));
+        assert!(!au_has_clean_idr(&au_from_nals(&[short.to_vec()])));
+        assert!(payload_needs_loss_taint(&short));
+
+        let mut d = H264Depacketizer::default();
+        assert_eq!(d.push(1, 1000, &short, true), None);
+        let stats = d.take_stats();
+        assert_eq!(stats.payload_unusable, 1);
+        assert!(d.take_tainted_timestamps().contains(&1000));
+
+        let valid_idr = [0x65, 0x80, 0x11];
+        assert!(is_clean_idr_nal(&valid_idr));
+        assert!(!payload_needs_loss_taint(&valid_idr));
+        d.reset();
+        assert!(d.take_tainted_timestamps().is_empty());
+        assert_eq!(
+            d.push(2, 2000, &valid_idr, true),
+            Some((2000, au_from_nals(&[valid_idr.to_vec()])))
+        );
     }
 
     #[test]

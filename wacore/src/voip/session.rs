@@ -3511,17 +3511,22 @@ mod tests {
         for info in 0..=255u8 {
             let mut header = tx.rtp.next_video_packet(true, info);
             header.marker = info % 2 != 0;
-            let packet =
-                protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, &[0x65, 0x88]);
+            let packet = protect_srtp_packet(
+                &tx.send_keys,
+                &header,
+                0,
+                WARP_MI_TAG_LEN,
+                &[0x65, 0x88, 0x99],
+            );
             let completed = rx.unprotect_video_packet(&packet).unwrap().1;
             let mut expected = Vec::new();
             if let Some((stamp, orientation)) = previous.take() {
-                expected.push((stamp, vec![0, 0, 0, 1, 0x65, 0x88], Some(orientation)));
+                expected.push((stamp, vec![0, 0, 0, 1, 0x65, 0x88, 0x99], Some(orientation)));
             }
             if header.marker {
                 expected.push((
                     header.timestamp,
-                    vec![0, 0, 0, 1, 0x65, 0x88],
+                    vec![0, 0, 0, 1, 0x65, 0x88, 0x99],
                     Some(info & 3),
                 ));
             } else {
@@ -3532,7 +3537,13 @@ mod tests {
 
         let mut header = tx.rtp.next_video_packet(true, 3);
         header.video_extension = None;
-        let packet = protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, &[0x65, 0x88]);
+        let packet = protect_srtp_packet(
+            &tx.send_keys,
+            &header,
+            0,
+            WARP_MI_TAG_LEN,
+            &[0x65, 0x88, 0x99],
+        );
         assert_eq!(
             rx.unprotect_video_packet(&packet).unwrap().1[0].2,
             Some(3),
@@ -3555,8 +3566,13 @@ mod tests {
             if info.is_none() {
                 header.video_extension = None;
             }
-            let packet =
-                protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, &[0x65, 0x88]);
+            let packet = protect_srtp_packet(
+                &tx.send_keys,
+                &header,
+                0,
+                WARP_MI_TAG_LEN,
+                &[0x65, 0x88, 0x99],
+            );
             let completed = rx.unprotect_video_packet(&packet).unwrap().1;
             assert_eq!(completed.len(), 1);
             completed[0].2
@@ -3591,11 +3607,16 @@ mod tests {
             if let Some(extension) = header.video_extension.as_mut() {
                 extension.short_offset = offset;
             }
-            let packet =
-                protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, &[0x65, 0x88]);
+            let packet = protect_srtp_packet(
+                &tx.send_keys,
+                &header,
+                0,
+                WARP_MI_TAG_LEN,
+                &[0x65, 0x88, 0x99],
+            );
             rx.unprotect_video_packet(&packet).unwrap().1
         };
-        let au = vec![0, 0, 0, 1, 0x65, 0x88];
+        let au = vec![0, 0, 0, 1, 0x65, 0x88, 0x99];
         assert_eq!(send(1, 12, 9000), vec![(9000, au.clone(), Some(1))]);
         assert_eq!(
             send(2, 79, 9000),
@@ -3705,7 +3726,7 @@ mod tests {
         let b = "222222222222222:0@lid";
         let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
         let mut rx = VideoPipeline::new(&video_params(&key, b, a)).unwrap();
-        let au = vec![0, 0, 0, 1, 0x65, 0x88];
+        let au = vec![0, 0, 0, 1, 0x65, 0x88, 0x99];
         for (timestamp, marker, info, expected) in [
             (u32::MAX - 5, false, 1, vec![]),
             (2, false, 3, vec![(u32::MAX - 5, au.clone(), Some(1))]),
@@ -3719,14 +3740,24 @@ mod tests {
         ] {
             let mut header = tx.rtp.next_video_packet(marker, info);
             header.timestamp = timestamp;
-            let packet =
-                protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, &[0x65, 0x88]);
+            let packet = protect_srtp_packet(
+                &tx.send_keys,
+                &header,
+                0,
+                WARP_MI_TAG_LEN,
+                &[0x65, 0x88, 0x99],
+            );
             assert_eq!(rx.unprotect_video_packet(&packet).unwrap().1, expected);
         }
         for reset in 0..4 {
             let mut header = tx.rtp.next_video_packet(false, 3);
-            let packet =
-                protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, &[0x65, 0x88]);
+            let packet = protect_srtp_packet(
+                &tx.send_keys,
+                &header,
+                0,
+                WARP_MI_TAG_LEN,
+                &[0x65, 0x88, 0x99],
+            );
             assert!(rx.unprotect_video_packet(&packet).unwrap().1.is_empty());
             match reset {
                 0 => rx.reset_reassembly(),
@@ -3737,8 +3768,13 @@ mod tests {
             header.sequence_number += 1;
             header.marker = true;
             header.video_extension = None;
-            let packet =
-                protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, &[0x65, 0x88]);
+            let packet = protect_srtp_packet(
+                &tx.send_keys,
+                &header,
+                0,
+                WARP_MI_TAG_LEN,
+                &[0x65, 0x88, 0x99],
+            );
             assert_eq!(
                 rx.unprotect_video_packet(&packet).unwrap().1,
                 [(header.timestamp, au.clone(), None)],
