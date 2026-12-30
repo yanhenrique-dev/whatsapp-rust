@@ -52,6 +52,64 @@ impl std::fmt::Debug for ReadLoopError {
     }
 }
 
+/// Fixed atom for a `DisconnectReason` variant. The variant's payload can carry
+/// server close text, TLS/IO errors or stanza codes, so it must never be formatted
+/// into a log line that is filtered by `reason=`.
+fn disconnect_log_kind(reason: &DisconnectReason) -> &'static str {
+    match reason {
+        DisconnectReason::ServerClose { .. } => "server_close",
+        DisconnectReason::StreamEnded => "stream_ended",
+        DisconnectReason::ReadError(_) => "read_error",
+        DisconnectReason::PrimaryAppStateInitializationFailed => "primary_app_state_init_failed",
+        DisconnectReason::StreamError { .. } => "stream_error",
+        _ => "other",
+    }
+}
+
+fn read_loop_error_log_kind(error: &ReadLoopError) -> &'static str {
+    match error {
+        ReadLoopError::Transport(reason) => disconnect_log_kind(reason),
+        ReadLoopError::NotStarted(_) => "not_started",
+        ReadLoopError::ChannelClosed => "channel_closed",
+        ReadLoopError::DecryptDesync(_) => "decrypt_desync",
+    }
+}
+
+/// Log a transport disconnect using only fixed codes; the real reason still
+/// travels with the returned `ReadLoopExit`/`ReadLoopError` for event consumers.
+fn log_transport_disconnect(reason: &DisconnectReason, clean: bool, expected: bool) {
+    let kind = disconnect_log_kind(reason);
+    if expected {
+        debug!(
+            "Transport disconnected as expected. reason=node_io_transport_disconnected disconnect_kind={kind}"
+        );
+    } else if clean {
+        info!(
+            "Connection closed by server; reconnecting. reason=node_io_transport_disconnected disconnect_kind={kind}"
+        );
+    } else {
+        warn!(
+            "Transport disconnected; reconnecting. reason=node_io_transport_disconnected disconnect_kind={kind}"
+        );
+    }
+}
+
+fn log_read_loop_outcome(outcome: &Result<ReadLoopExit, ReadLoopError>) {
+    match outcome {
+        Ok(ReadLoopExit::Expected) => {
+            debug!("Message processing loop exited: expected disconnect.")
+        }
+        Ok(ReadLoopExit::ServerRecycle(reason)) => debug!(
+            "Message processing loop exited: stream recycled. reason=node_io_transport_disconnected disconnect_kind={}",
+            disconnect_log_kind(reason)
+        ),
+        Err(e) => debug!(
+            "Message processing loop exited with an error. reason=node_io_read_loop_error disconnect_kind={}",
+            read_loop_error_log_kind(e)
+        ),
+    }
+}
+
 impl ReadLoopError {
     /// The disconnect reason to surface on the `Disconnected` event; failures
     /// that carry none map to `Unknown` (conservative, matches `is_clean_shutdown`).
@@ -381,15 +439,7 @@ impl Client {
         // this is what pairs a loop that started with the connection that ended
         // it. Severity stays with the callers — `drive_connection` decides
         // which of these is worth an event and which is routine.
-        match &outcome {
-            Ok(ReadLoopExit::Expected) => {
-                debug!("Message processing loop exited: expected disconnect.")
-            }
-            Ok(ReadLoopExit::ServerRecycle(reason)) => {
-                debug!("Message processing loop exited: stream recycled ({reason:?}).")
-            }
-            Err(e) => debug!("Message processing loop exited with an error: {e}"),
-        }
+        log_read_loop_outcome(&outcome);
         outcome
     }
 
@@ -441,14 +491,14 @@ impl Client {
                                         // A routine server recycle (clean EOF / normal close) is not
                                         // an error — quiet log, Ok exit. A real transport error stays
                                         // WARN + Err so it's never hidden behind reconnect noise.
-                                        if reason.is_clean_shutdown() {
-                                            info!("Connection closed by server ({reason}); reconnecting.");
+                                        let clean = reason.is_clean_shutdown();
+                                        log_transport_disconnect(&reason, clean, false);
+                                        if clean {
                                             return Ok(ReadLoopExit::ServerRecycle(reason));
                                         }
-                                        warn!("Transport disconnected: {reason}; reconnecting. reason=node_io_transport_disconnected");
                                         return Err(ReadLoopError::Transport(reason));
                                     } else {
-                                        debug!("Transport disconnected as expected: {reason}");
+                                        log_transport_disconnect(&reason, false, true);
                                         return Ok(ReadLoopExit::Expected);
                                     }
                                 }
@@ -3375,6 +3425,78 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transport_disconnect_logs_only_fixed_reason_codes() {
+        use crate::test_utils::log_capture;
+        use wacore::net::DisconnectReason;
+
+        if log_capture::delegated_to_child(
+            "client::node_io::tests::transport_disconnect_logs_only_fixed_reason_codes",
+        ) {
+            return;
+        }
+        let capture = log_capture::session();
+        let cases = [
+            (
+                DisconnectReason::ReadError("synthetic-private-read-error".into()),
+                "read_error",
+                false,
+            ),
+            (
+                DisconnectReason::ServerClose {
+                    code: Some(1000),
+                    reason: "synthetic-private-close".into(),
+                },
+                "server_close",
+                true,
+            ),
+            (
+                DisconnectReason::StreamError {
+                    code: Some("synthetic-private-code@s.whatsapp.net".into()),
+                },
+                "stream_error",
+                false,
+            ),
+        ];
+        for (reason, _kind, clean) in cases {
+            log_transport_disconnect(&reason, clean, false);
+            log_read_loop_outcome(&if clean {
+                Ok(ReadLoopExit::ServerRecycle(reason.clone()))
+            } else {
+                Err(ReadLoopError::Transport(reason.clone()))
+            });
+        }
+        let records = capture.records_for("whatsapp_rust::client::node_io");
+        assert_eq!(records.len(), 6);
+        for (_, message) in &records {
+            assert!(
+                message.contains("reason=node_io_transport_disconnected")
+                    || message.contains("reason=node_io_read_loop_error"),
+                "missing fixed reason code in {message}"
+            );
+            for marker in [
+                "synthetic-private",
+                "synthetic-private-read-error",
+                "synthetic-private-close",
+                "synthetic-private-code",
+                "@",
+            ] {
+                assert!(
+                    !message.contains(marker),
+                    "dynamic disconnect detail leaked in {message}"
+                );
+            }
+        }
+        for kind in ["read_error", "server_close", "stream_error"] {
+            assert!(
+                records
+                    .iter()
+                    .any(|(_, message)| message.contains(&format!("disconnect_kind={kind}"))),
+                "missing disconnect_kind={kind}"
+            );
+        }
+    }
+
     /// Compare this diagnostic on the exact base and head with identical flags.
     /// It constructs futures without polling them or opening a network session.
     #[tokio::test]
