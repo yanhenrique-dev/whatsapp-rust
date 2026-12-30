@@ -459,8 +459,10 @@ impl GroupMediaRegistry {
                 && let Some(video) = receiver.video.as_mut()
             {
                 // Preserve SRTP replay state for a later reactivation, but discard incomplete
-                // pre-downgrade access units so they cannot be emitted under the new roster.
+                // pre-downgrade access units and the old sequence expectation: the peer can
+                // restart its video sequence below the pre-downgrade value when video returns.
                 video.reset_depacketizer();
+                receiver.video_expected = None;
             }
             receiver.video_enabled = update.media == "video";
             next.insert(participant_id, receiver);

@@ -3153,6 +3153,7 @@ impl CallEngine {
         if let Some(group) = self.group.as_mut() {
             group.keyframe_requests.clear();
             group.video_gates.clear();
+            group.registry.reset_video_gates();
         }
         if let Some(v) = self.media.as_mut().and_then(|m| m.video.as_mut()) {
             v.active = false;
@@ -8502,6 +8503,10 @@ mod tests {
     }
 
     fn group_peer_video(epoch: &[u8]) -> VideoPipeline {
+        group_peer_video_with_stride(epoch, VIDEO_TS_STRIDE_15FPS)
+    }
+
+    fn group_peer_video_with_stride(epoch: &[u8], ts_stride: u32) -> VideoPipeline {
         use crate::voip::session::{VideoPipeline, VideoPipelineParams};
         let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
         VideoPipeline::new(&VideoPipelineParams {
@@ -8509,7 +8514,7 @@ mod tests {
             self_lid: PEER_LID,
             peer_lid: SELF_LID,
             ssrc: ssrc::derive_video_participant_ssrc("CID", &peer_id),
-            ts_stride: VIDEO_TS_STRIDE_15FPS,
+            ts_stride,
             warp_mi_tag_len: WARP_MI_TAG_LEN,
         })
         .expect("peer video pipeline")
@@ -11842,6 +11847,11 @@ mod tests {
     }
 
     fn group_plis(eng: &mut CallEngine, epoch: &[u8]) -> Vec<Vec<u8>> {
+        let (outs, _) = drain(eng);
+        group_plis_from(eng, epoch, &outs)
+    }
+
+    fn group_plis_from(eng: &CallEngine, epoch: &[u8], outs: &[Output]) -> Vec<Vec<u8>> {
         use crate::voip::e2e_srtp::{derive_srtcp_keys_from_raw, unprotect_srtcp};
         let local = eng
             .media
@@ -11853,18 +11863,17 @@ mod tests {
             .pipe
             .send_ssrc();
         let key = derive_srtcp_keys_from_raw(epoch, &eng.self_participant_id).unwrap();
-        let (outs, _) = drain(eng);
-        outs.into_iter()
+        outs.iter()
             .filter_map(|out| {
                 let Output::Transmit(packet) = out else {
                     return None;
                 };
-                if classify_relay_packet(&packet) != RelayPacketKind::Rtcp
-                    || parse_rtcp_sender_ssrc(&packet) != Some(local)
+                if classify_relay_packet(packet) != RelayPacketKind::Rtcp
+                    || parse_rtcp_sender_ssrc(packet) != Some(local)
                 {
                     return None;
                 }
-                let (plain, _) = unprotect_srtcp(&key, local, &packet)
+                let (plain, _) = unprotect_srtcp(&key, local, packet)
                     .expect("local group epoch decrypts feedback");
                 if plain.len() < 12 || plain[1] != RTCP_PT_PSFB || plain[0] & 0x0f != 1 {
                     return None;
@@ -12183,6 +12192,167 @@ mod tests {
         }
         let (outputs, _) = drain(&mut eng);
         assert_eq!(group_video_frames(&outputs).len(), 1);
+    }
+
+    #[test]
+    fn group_video_downgrade_to_audio_resets_receiver_sequence_expectation() {
+        let (mut eng, epoch, _la, _lv) = group_allocated_engine_with_other();
+        let mut a = group_peer_video(&epoch);
+        let mut b = group_peer_video_for(&epoch, OTHER_PEER_LID);
+
+        // Phase 1: A sends 80 single-packet AUs (sequence 0..=79) and B sends one.
+        let idr = video_au(10);
+        // Leave a replay-window hole (sequences 10..=29) so the restarted stream can use a
+        // lower, unseen sequence number without being rejected by SRTP replay protection.
+        for step in 0..80 {
+            for packet in a.protect_video(&idr) {
+                if !(10..30).contains(&step) {
+                    eng.handle_input(100 + step, Input::RelayPacket(&packet));
+                }
+            }
+        }
+        for packet in b.protect_video(&idr) {
+            eng.handle_input(200, Input::RelayPacket(&packet));
+        }
+        let _ = drain(&mut eng);
+
+        // Downgrade to audio, then reactivate video on the same epoch and participants.
+        let mut audio = group_update_with_other(9);
+        audio.media = "audio".into();
+        eng.apply_group_update(210, &audio).unwrap();
+        let _ = drain(&mut eng);
+        let video = group_update_with_other(10);
+        eng.apply_group_update(220, &video).unwrap();
+        assert!(eng.enable_video());
+        let _ = drain(&mut eng);
+
+        // A restarts its video sequence below the pre-downgrade expectation (80) while staying
+        // inside the receiver's SRTP replay window (highest 79, so seq 20 is unseen). A faster
+        // clock on the restarted stream keeps timestamps moving forward as they would for a
+        // live encoder that continued its RTP clock across the audio interlude.
+        let mut a2 = group_peer_video_with_stride(&epoch, VIDEO_TS_STRIDE_15FPS * 4);
+        for _ in 0..20 {
+            let _discarded = a2.protect_video(&idr);
+        }
+        for packet in a2.protect_video(&idr) {
+            eng.handle_input(230, Input::RelayPacket(&packet));
+        }
+        let (outs, _) = drain(&mut eng);
+        let frames = group_video_frames(&outs);
+        assert_eq!(
+            frames.len(),
+            1,
+            "the first IDR of the restarted stream must be delivered"
+        );
+        assert!(frames[0].keyframe);
+        assert!(
+            group_plis(&mut eng, &epoch).is_empty(),
+            "a restarted sequence must not trigger a spurious PLI"
+        );
+        let a_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
+        let b_id = ssrc::format_e2e_srtp_participant_id(OTHER_PEER_LID);
+        assert!(
+            !eng.group
+                .as_ref()
+                .unwrap()
+                .video_gates
+                .get(&a_id)
+                .is_some_and(|gate| gate.discontinuous),
+            "A must not stay discontinuous after a clean restart"
+        );
+
+        // A real loss after reactivation must still be detected and recovered.
+        let _lost = a2.protect_video(&video_delta_au(50));
+        for packet in a2.protect_video(&video_delta_au(50)) {
+            eng.handle_input(240, Input::RelayPacket(&packet));
+        }
+        let (outs, _) = drain(&mut eng);
+        assert!(
+            group_video_frames(&outs).is_empty(),
+            "a delta after a real post-reactivation loss must be withheld"
+        );
+        assert_eq!(
+            group_plis_from(&eng, &epoch, &outs).len(),
+            1,
+            "a real loss must still request a keyframe from A"
+        );
+        assert!(
+            eng.group
+                .as_ref()
+                .unwrap()
+                .video_gates
+                .get(&a_id)
+                .is_some_and(|gate| gate.discontinuous)
+        );
+        for packet in a2.protect_video(&idr) {
+            eng.handle_input(250, Input::RelayPacket(&packet));
+        }
+        let (outs, _) = drain(&mut eng);
+        assert_eq!(
+            group_video_frames(&outs).len(),
+            1,
+            "A's clean IDR recovers A"
+        );
+
+        // B's normal usage is unaffected throughout the downgrade/upgrade.
+        let b_delta = video_delta_au(50);
+        for packet in b.protect_video(&b_delta) {
+            eng.handle_input(260, Input::RelayPacket(&packet));
+        }
+        let (outs, _) = drain(&mut eng);
+        let frames = group_video_frames(&outs);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].data, b_delta);
+        assert!(
+            !eng.group
+                .as_ref()
+                .unwrap()
+                .video_gates
+                .get(&b_id)
+                .is_some_and(|gate| gate.discontinuous),
+            "B must not be gated by A's loss"
+        );
+    }
+
+    #[test]
+    fn group_video_downgrade_does_not_invent_a_gap_on_higher_restart() {
+        let (mut eng, epoch, _la, _lv) = group_allocated_engine_with_other();
+        let mut a = group_peer_video(&epoch);
+        let idr = video_au(10);
+        for step in 0..5 {
+            for packet in a.protect_video(&idr) {
+                eng.handle_input(100 + step, Input::RelayPacket(&packet));
+            }
+        }
+        let _ = drain(&mut eng);
+
+        let mut audio = group_update_with_other(9);
+        audio.media = "audio".into();
+        eng.apply_group_update(200, &audio).unwrap();
+        let _ = drain(&mut eng);
+        eng.apply_group_update(210, &group_update_with_other(10))
+            .unwrap();
+        assert!(eng.enable_video());
+        let _ = drain(&mut eng);
+
+        // A's restarted sequence (20) is above the pre-downgrade expectation (5).
+        let mut a2 = group_peer_video(&epoch);
+        for _ in 0..20 {
+            let _discarded = a2.protect_video(&idr);
+        }
+        for packet in a2.protect_video(&idr) {
+            eng.handle_input(220, Input::RelayPacket(&packet));
+        }
+        let (outs, _) = drain(&mut eng);
+        assert_eq!(
+            group_video_frames(&outs).len(),
+            1,
+            "a higher restarted sequence must not be treated as a loss"
+        );
+        assert!(
+            group_plis(&mut eng, &epoch).is_empty(),
+            "a higher restarted sequence must not trigger a spurious PLI"
+        );
     }
 
     #[test]
