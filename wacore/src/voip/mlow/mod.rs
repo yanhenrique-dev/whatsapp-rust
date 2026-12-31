@@ -52,3 +52,32 @@ mod toc;
 pub use analysis::stage_bench;
 pub use decoder::{MlowDecoder, MlowFrameReport};
 pub use encode::{MlowEncoder, MlowError};
+
+/// Samples a bare MLOW RTP payload declares it carries at 16 kHz, if it is a well-formed active
+/// MLOW packet at the codec's implemented operating point.
+///
+/// Used only as content evidence when a standard-Opus receiver receives MLOW bytes on the shared
+/// PT 120. SID/DTX, the embedded-Opus escape, unsupported rates/durations and malformed multiframe
+/// envelopes return `None`: those are not evidence about the peer's grammar.
+pub(crate) fn declared_packet_samples(payload: &[u8]) -> Option<u32> {
+    let declared_frame = |frame: &[u8]| -> Option<u32> {
+        let toc = toc::parse_mlow_toc(*frame.first()?);
+        if toc.std_opus
+            || toc.sid
+            || toc.sample_rate != 16_000
+            || !matches!(toc.frame_ms, 20 | 60 | 120)
+        {
+            return None;
+        }
+        Some((16 * toc.frame_ms) as u32)
+    };
+    let total = if multiframe::is_multiframe(payload) {
+        multiframe::split_multiframe(payload)
+            .ok()?
+            .into_iter()
+            .try_fold(0u32, |sum, frame| Some(sum + declared_frame(frame)?))?
+    } else {
+        declared_frame(payload)?
+    };
+    (total > 0 && total <= 1_920).then_some(total)
+}

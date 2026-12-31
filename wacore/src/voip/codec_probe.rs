@@ -55,26 +55,52 @@ impl InboundCodecProbe {
         clock_rate: u32,
         negotiated_step: u32,
     ) -> Option<AudioCodec> {
-        if self.decided || active != AudioCodec::Mlow {
+        if self.decided {
             return None;
         }
         let span = frame_span?;
-        // The peer must also be pacing at the cadence the call negotiated. Without this the
-        // agreement is not evidence at all: MLow reads bits 4:3 as {10,20,60,120} ms and an Opus
-        // SILK TOC reads the SAME bits as {10,20,40,60}, so the two grammars agree by construction
-        // at 10 and 20 ms. A genuine MLow stream at either duration -- which reaches this function
-        // precisely because the operating-point guard refused it, so nothing decoded -- would
-        // otherwise be promoted to Opus and the call would break in both directions, permanently.
-        //
-        // At the negotiated 960-sample step the collision cannot happen: those same MLow durations
-        // read as 40 ms of Opus, every reachable total is a multiple of 640, and 960 is not.
-        if span != negotiated_step {
-            self.agreeing = 0;
-            return None;
-        }
-        let agrees = opus_packet_shape(payload)
-            .and_then(|shape| shape.total_samples(clock_rate))
-            .is_some_and(|declared| declared == span);
+        let agrees = match active {
+            AudioCodec::Mlow => {
+                // The peer must also be pacing at the cadence the call negotiated. Without this
+                // the agreement is not evidence at all: MLow reads bits 4:3 as {10,20,60,120} ms
+                // and an Opus SILK TOC reads the SAME bits as {10,20,40,60}, so the two grammars
+                // agree by construction at 10 and 20 ms. A genuine MLow stream at either duration
+                // -- which reaches this function precisely because the operating-point guard
+                // refused it, so nothing decoded -- would otherwise be promoted to Opus and the
+                // call would break in both directions, permanently.
+                //
+                // At the negotiated 960-sample step the collision cannot happen: those same MLow
+                // durations read as 40 ms of Opus, every reachable total is a multiple of 640, and
+                // 960 is not.
+                if span != negotiated_step {
+                    self.agreeing = 0;
+                    return None;
+                }
+                opus_packet_shape(payload)
+                    .and_then(|shape| shape.total_samples(clock_rate))
+                    .is_some_and(|declared| declared == span)
+            }
+            AudioCodec::Opus => {
+                // The reverse mismatch: a standard-Opus call receiving MLOW bytes on a shared
+                // payload type (PT 120). The packet must declare the duration the RTP timestamps
+                // advance by and must NOT be a structurally valid Opus packet claiming the same
+                // span. A genuine MLOW packet and an Opus packet cannot satisfy both statements.
+                let opus_claims_span = opus_packet_shape(payload)
+                    .and_then(|shape| shape.total_samples(clock_rate))
+                    .is_some_and(|declared| declared == span);
+                #[cfg(feature = "voip-mlow")]
+                {
+                    !opus_claims_span
+                        && super::mlow::declared_packet_samples(payload)
+                            .is_some_and(|declared| declared == span)
+                }
+                #[cfg(not(feature = "voip-mlow"))]
+                {
+                    let _ = opus_claims_span;
+                    false
+                }
+            }
+        };
         if !agrees {
             self.agreeing = 0;
             return None;
@@ -84,7 +110,19 @@ impl InboundCodecProbe {
             return None;
         }
         self.decided = true;
-        Some(AudioCodec::Opus)
+        Some(match active {
+            AudioCodec::Mlow => AudioCodec::Opus,
+            AudioCodec::Opus => AudioCodec::Mlow,
+        })
+    }
+
+    /// Latch the decision without waiting for the content corroborator.
+    ///
+    /// A payload type only one profile carries is already unambiguous; recording that decision
+    /// keeps the content probe from later reopening the question and flapping the decoder.
+    pub(crate) fn latch(&mut self) {
+        self.decided = true;
+        self.agreeing = 0;
     }
 
     /// Forget the streak without clearing the decision.
@@ -231,7 +269,7 @@ mod tests {
     }
 
     // The probe rescues a receive path that negotiated MLow. A call already on Opus has nothing to
-    // promote to, and must not be dragged back.
+    // promote to, and must not be dragged back by an ordinary Opus stream.
     #[test]
     fn a_call_already_on_opus_is_left_alone() {
         let mut probe = InboundCodecProbe::default();
@@ -239,6 +277,51 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(
                 probe.observe(&packet, AudioCodec::Opus, Some(960), 16_000, 960),
+                None
+            );
+        }
+    }
+
+    // The reverse mismatch: a standard-Opus call receives bare MLOW frames on the shared PT 120.
+    // MLOW's 60 ms TOC reads as 40 ms of Opus, so its declared duration matches the RTP step while
+    // the Opus header does not; three agreeing packets are enough evidence to move to MLow.
+    #[cfg(feature = "voip-mlow")]
+    #[test]
+    fn three_agreeing_mlow_packets_promote_a_standard_opus_call_to_mlow() {
+        let mut probe = InboundCodecProbe::default();
+        // 0x50 is a 16 kHz, 60 ms, active MLOW TOC. Read as Opus it is SILK WB 40 ms.
+        let packet: Vec<u8> = core::iter::once(0x50u8)
+            .chain((0..40).map(|i| (i % 251) as u8))
+            .collect();
+        assert_eq!(
+            probe.observe(&packet, AudioCodec::Opus, Some(960), 16_000, 960),
+            None
+        );
+        assert_eq!(
+            probe.observe(&packet, AudioCodec::Opus, Some(960), 16_000, 960),
+            None
+        );
+        assert_eq!(
+            probe.observe(&packet, AudioCodec::Opus, Some(960), 16_000, 960),
+            Some(AudioCodec::Mlow)
+        );
+        assert_eq!(
+            probe.observe(&packet, AudioCodec::Opus, Some(960), 16_000, 960),
+            None,
+            "the reverse decision is taken once"
+        );
+    }
+
+    // MLOW's DTX/SID packet must not look like a codec mismatch on a standard-Opus call: short
+    // native Opus comfort-noise packets share the same grammar space, and switching a healthy Opus
+    // call to MLOW over one would corrupt every real Opus frame after it.
+    #[cfg(feature = "voip-mlow")]
+    #[test]
+    fn an_mlow_sid_packet_does_not_pull_a_standard_opus_call_to_mlow() {
+        let mut probe = InboundCodecProbe::default();
+        for _ in 0..10 {
+            assert_eq!(
+                probe.observe(&[0x90], AudioCodec::Opus, Some(960), 16_000, 960),
                 None
             );
         }

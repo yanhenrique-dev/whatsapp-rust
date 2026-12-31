@@ -634,6 +634,13 @@ fn translate_encoded_for_active_format(m: &MediaState, payload: &[u8]) -> Option
 /// Free function rather than a method because both callers hold `&mut MediaState` while the switch
 /// it may return needs the whole engine; the verdict is applied once that borrow ends.
 fn observe_codec_content(m: &mut MediaState, payload: &[u8]) -> Option<AudioCodec> {
+    let sibling = match m.active_format.codec {
+        AudioCodec::Mlow => AudioCodec::Opus,
+        AudioCodec::Opus => AudioCodec::Mlow,
+    };
+    if m.active_format.sibling_for(sibling).is_none() {
+        return None;
+    }
     m.codec_probe.observe(
         payload,
         m.active_format.codec,
@@ -4300,6 +4307,51 @@ impl CallEngine {
             self.health.media_started(now);
         }
         self.health.on_rtp(now);
+        // A standard-Opus session can receive a peer that ignored the negotiation and kept its
+        // MLOW default. PT 121 (SplitRed) and PT 122 (mlow-1) belong to the MLOW profile only;
+        // standard Opus has no such types, so the gate below used to discard every packet for the
+        // whole call. The MLOW sibling has identical RTP timing and PT 120, so swapping
+        // active_format changes only the payload grammar. Authenticate first: a forged packet
+        // must not be able to move the decoder or consume the flap budget.
+        let payload_type = wire_header.payload_type;
+        let mlow_sibling_accepts_pt = !m.active_format.accepts_rtp_payload_type(payload_type)
+            && m.active_format.codec == AudioCodec::Opus
+            && m.active_format
+                .sibling_for(AudioCodec::Mlow)
+                .is_some_and(|format| {
+                    matches!(format.rtp_profile, AudioRtpProfile::Mlow)
+                        && format.accepts_rtp_payload_type(payload_type)
+                });
+        let mlow_packet = mlow_sibling_accepts_pt
+            .then(|| m.pipe.unprotect_audio_checked(pkt).ok())
+            .flatten()
+            .map(|(header, payload)| {
+                let payload_len = payload.len();
+                (header, payload, payload_len)
+            });
+        if let Some((header, payload, payload_len)) = mlow_packet {
+            match self.switch_audio_codec(AudioCodec::Mlow, CodecDecisionSource::Content) {
+                Ok(()) => {
+                    if let Some(media) = self.media.as_mut() {
+                        // The payload type itself settled the grammar question; do not let the
+                        // content probe later drag the call back and forth.
+                        media.codec_probe.latch();
+                    }
+                    self.on_audio_rtp(now, header, payload, payload_len);
+                }
+                Err(error) => {
+                    log::debug!(
+                        "voip: peer sent MLOW payload type {payload_type} but the codec switch was refused: {error}"
+                    );
+                    self.media_stats.rtp_payload_type_unexpected = self
+                        .media_stats
+                        .rtp_payload_type_unexpected
+                        .saturating_add(1);
+                    self.media_stats.last_unexpected_payload_type = payload_type;
+                }
+            }
+            return;
+        }
         // Gated on the ACTIVE format, which is what every step below decodes with. Read from the
         // negotiated one, an MLow call switched to standard Opus would keep admitting PT 121 --
         // MLow's redundancy type, which standard Opus does not have -- and hand the RED wrapper to
@@ -4653,8 +4705,10 @@ impl CallEngine {
         if m.audio.io == AudioIo::Pcm
             && !unauthenticated
             && codec == AudioCodec::Opus
-            && m.active_format.codec == AudioCodec::Mlow
             && !m.active_format.payload_is_mlow_escape(&encoded)
+            && (m.active_format.codec == AudioCodec::Mlow
+                || (m.active_format.codec == AudioCodec::Opus
+                    && m.active_format.sibling_for(AudioCodec::Mlow).is_some()))
         {
             probe_verdict = observe_codec_content(m, &encoded);
         }
@@ -10171,23 +10225,24 @@ mod tests {
         );
     }
 
-    // The payload-type gate has to move with the switch. MLow carries a redundancy type (PT 121)
-    // that standard Opus does not have, so a gate reading the NEGOTIATED format kept admitting it
-    // after a switch to Opus -- and the classifier below, reading the active one, called the RED
-    // wrapper an Opus frame and handed it to the Opus decoder.
+    // A peer that keeps sending MLow's RED payload type after the call was moved to standard Opus
+    // is telling us, in the payload type itself, which grammar it is actually speaking. The
+    // fallback moves the active format back to the MLow sibling and labels the frame MLow, rather
+    // than handing a RED wrapper to the Opus decoder or discarding the call forever. One switch,
+    // and later packets stay on MLow without flapping.
     #[test]
-    fn a_redundancy_payload_type_is_refused_after_switching_away_from_mlow() {
+    fn a_redundancy_payload_type_moves_an_opus_call_back_to_mlow_without_flapping() {
         let mut cfg = config(true);
         cfg.audio = AudioConfig::encoded(AudioFormat::MLOW_16KHZ_60MS);
         let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let mut peer_tx = peer_pipeline();
+        assert!(peer_tx.set_audio_payload_type(RTP_PAYLOAD_TYPE_MLOW_RED));
         let body: Vec<u8> = core::iter::once(0x58u8).chain(0..40u8).collect();
 
         // While the call is MLow, PT 121 is part of its profile and is delivered.
-        let mut packet = peer_tx.protect_audio(&body);
-        packet[1] = (packet[1] & 0x80) | RTP_PAYLOAD_TYPE_MLOW_RED;
+        let packet = peer_tx.protect_audio(&body);
         eng.handle_input(1, Input::RelayPacket(&packet));
         let _ = drain(&mut eng);
         assert_eq!(
@@ -10200,20 +10255,39 @@ mod tests {
             .expect("swappable");
         let _ = drain(&mut eng);
 
-        // Standard Opus has no such type: a delayed or reordered one must be refused, not decoded.
-        let mut packet = peer_tx.protect_audio(&body);
-        packet[1] = (packet[1] & 0x80) | RTP_PAYLOAD_TYPE_MLOW_RED;
+        // Standard Opus does not have PT 121, so a peer still sending it is kept on MLow; the
+        // RED wrapper must never reach a consumer labelled as an Opus frame.
+        let packet = peer_tx.protect_audio(&body);
         eng.handle_input(2, Input::RelayPacket(&packet));
         let (outputs, _) = drain(&mut eng);
         assert_eq!(
+            eng.active_audio_codec(),
+            Some(AudioCodec::Mlow),
+            "PT 121 moves the active grammar back to the MLow sibling"
+        );
+        assert_eq!(
             eng.media_stats().rtp_payload_type_unexpected,
-            1,
-            "the redundancy type is outside the active profile and is counted as such"
+            0,
+            "the fallback claims the packet rather than discarding it"
         );
-        assert!(
-            !outputs.iter().any(|o| matches!(o, Output::EncodedAudio(_))),
-            "and a RED wrapper must never reach a consumer labelled as an Opus frame"
-        );
+        let frame = outputs
+            .iter()
+            .find_map(|o| match o {
+                Output::EncodedAudio(frame) => Some(frame),
+                _ => None,
+            })
+            .expect("a valid MLow RED packet must reach the encoded sink");
+        assert_eq!(frame.codec, AudioCodec::Mlow);
+        assert_eq!(frame.format, AudioFormat::MLOW_16KHZ_60MS);
+        assert_eq!(eng.media_stats().codec_switches, 2);
+
+        // Another packet on the same type stays on MLow: no ping-pong.
+        let packet = peer_tx.protect_audio(&body);
+        eng.handle_input(3, Input::RelayPacket(&packet));
+        let _ = drain(&mut eng);
+        assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Mlow));
+        assert_eq!(eng.media_stats().codec_switches, 2);
+        assert_eq!(eng.media_stats().rtp_payload_type_unexpected, 0);
     }
 
     // The peer is the one that must be able to read the frame, so a format the engine has not
@@ -16941,6 +17015,195 @@ mod tests {
         assert_eq!(stats.rtp_received, 3);
         assert!(stats.audio_frames_decoded > 0);
         assert!(playout_peak(&mut eng, 10, 10) > 0, "the peer is heard");
+    }
+
+    /// The production standard-Opus PCM call: negotiated OPUS_16KHZ_60MS with a foreign Opus
+    /// decoder/encoder installed, started and allocated.
+    fn opus_pcm_engine() -> CallEngine {
+        let mut cfg = config(true);
+        cfg.audio = AudioConfig::OPUS_PCM;
+        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new()))
+            .expect("standard Opus PCM")
+            .with_foreign_audio_codec(Box::new(StubForeignCodec {
+                samples: SAMPLES as usize,
+            }));
+        eng.start(0, 0);
+        let _ = drain(&mut eng);
+        let success = allocate_success(&eng);
+        eng.handle_input(0, Input::RelayPacket(&success));
+        let _ = drain(&mut eng);
+        eng
+    }
+
+    fn events_of(outputs: &[Output]) -> Vec<CallEvent> {
+        outputs
+            .iter()
+            .filter_map(|o| match o {
+                Output::Event(ev) => Some(ev.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // A peer that ignored the standard-Opus negotiation and kept its MLOW default sends SplitRed
+    // on PT 121. The gate used to reject the type forever: `rtp_payload_type_unexpected` climbed,
+    // `rtp_received`/`audio_frames_decoded` stayed at zero, and the watchdog reported a silent
+    // call for its whole duration. The MLOW sibling has the same timing and PT 120 on the wire,
+    // so the engine can authenticate the packet, swap the active grammar and decode it instead.
+    #[test]
+    fn standard_opus_receiving_mlow_red_switches_and_plays_audio() {
+        let mut eng = opus_pcm_engine();
+        let mut peer_tx = peer_pipeline();
+        assert!(peer_tx.set_audio_payload_type(RTP_PAYLOAD_TYPE_MLOW_RED));
+        let frames = mlow_tone_frames(6);
+        let mut events = Vec::new();
+        for (n, frame) in frames.iter().enumerate() {
+            // Zero-redundancy SplitRed: main marker 0x00 then the MLOW frame.
+            let mut red = vec![0x00];
+            red.extend_from_slice(frame);
+            let packet = peer_tx.protect_audio(&red);
+            eng.handle_input(n as u64 + 1, Input::RelayPacket(&packet));
+            let (outputs, _) = drain(&mut eng);
+            events.extend(events_of(&outputs));
+        }
+        assert_eq!(
+            eng.active_audio_codec(),
+            Some(AudioCodec::Mlow),
+            "an MLOW-only payload type in a standard-Opus session must move the active grammar"
+        );
+        assert_eq!(
+            events.iter().find_map(|ev| match ev {
+                CallEvent::AudioCodecSwitched {
+                    from, to, source, ..
+                } => Some((*from, *to, *source)),
+                _ => None,
+            }),
+            Some((
+                AudioCodec::Opus,
+                AudioCodec::Mlow,
+                CodecDecisionSource::Content
+            )),
+            "the switch must be surfaced as content contradicting negotiation"
+        );
+        let stats = eng.media_stats();
+        assert_eq!(stats.codec_switches, 1, "one stable switch, no ping-pong");
+        assert_eq!(
+            stats.rtp_payload_type_unexpected, 0,
+            "the fallback claims the packet rather than discarding it"
+        );
+        assert_eq!(stats.rtp_received, 6);
+        assert!(
+            stats.audio_frames_decoded >= 5,
+            "every packet after the first must decode as MLOW, got {stats:?}"
+        );
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                CallEvent::AudioSilent { .. } | CallEvent::AudioReceptionStalled { .. }
+            )),
+            "a rescued stream must not alarm: {events:?}"
+        );
+        assert!(playout_peak(&mut eng, 100, 20) > 0, "the peer is heard");
+        eng.handle_input(1_000, Input::MicFrame(&[2_000i16; 960]));
+        let (outputs, _) = drain(&mut eng);
+        assert!(
+            outputs.iter().any(|o| matches!(o, Output::Transmit(_))),
+            "outbound follows the switch to MLOW"
+        );
+        assert_eq!(eng.media_stats().outbound_frames_without_encoder, 0);
+    }
+
+    // The shared PT 120 carries both grammars; a peer that kept MLOW can send bare MLOW frames
+    // there too. The reverse content probe must recognize them from the packet's declared
+    // duration and its RTP timestamp step, without mistaking normal Opus for MLOW.
+    #[test]
+    fn standard_opus_receiving_mlow_on_pt120_switches_and_plays_audio() {
+        let mut eng = opus_pcm_engine();
+        let mut peer_tx = peer_pipeline();
+        let frames = mlow_tone_frames(8);
+        let mut events = Vec::new();
+        for (n, frame) in frames.iter().enumerate() {
+            let packet = peer_tx.protect_audio(frame);
+            eng.handle_input(n as u64 + 1, Input::RelayPacket(&packet));
+            let (outputs, _) = drain(&mut eng);
+            events.extend(events_of(&outputs));
+        }
+        assert_eq!(
+            eng.active_audio_codec(),
+            Some(AudioCodec::Mlow),
+            "MLOW frames on the shared PT 120 must also move the grammar"
+        );
+        assert_eq!(
+            events.iter().find_map(|ev| match ev {
+                CallEvent::AudioCodecSwitched {
+                    from, to, source, ..
+                } => Some((*from, *to, *source)),
+                _ => None,
+            }),
+            Some((
+                AudioCodec::Opus,
+                AudioCodec::Mlow,
+                CodecDecisionSource::Content
+            ))
+        );
+        let stats = eng.media_stats();
+        assert_eq!(stats.codec_switches, 1, "the reverse probe decides once");
+        assert_eq!(stats.rtp_payload_type_unexpected, 0);
+        assert!(
+            stats.audio_frames_decoded >= 4,
+            "packets after the probe switches must decode as MLOW, got {stats:?}"
+        );
+        assert!(playout_peak(&mut eng, 100, 20) > 0, "the peer is heard");
+        assert!(!events.iter().any(|ev| matches!(
+            ev,
+            CallEvent::AudioSilent { .. } | CallEvent::AudioReceptionStalled { .. }
+        )));
+    }
+
+    // The rescue path must not drag a healthy native-Opus stream off Opus.
+    #[test]
+    fn standard_opus_with_native_opus_frames_stays_on_opus() {
+        let mut eng = opus_pcm_engine();
+        let mut peer_tx = peer_pipeline();
+        let body: Vec<u8> = core::iter::once(0x58u8).chain(0..80u8).collect();
+        let mut events = Vec::new();
+        for n in 0..8u64 {
+            let packet = peer_tx.protect_audio(&body);
+            eng.handle_input(n + 1, Input::RelayPacket(&packet));
+            let (outputs, _) = drain(&mut eng);
+            events.extend(events_of(&outputs));
+        }
+        assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+        let stats = eng.media_stats();
+        assert_eq!(stats.codec_switches, 0, "healthy Opus must never switch");
+        assert_eq!(stats.rtp_payload_type_unexpected, 0);
+        assert_eq!(stats.foreign_frames_decoded, 8);
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, CallEvent::AudioCodecSwitched { .. }))
+        );
+    }
+
+    // A forged or mis-keyed packet must not move the decoder: only an authenticated MLOW-only
+    // payload type is evidence about the peer's grammar.
+    #[test]
+    fn an_unauthenticated_mlow_red_packet_does_not_switch_a_standard_opus_call() {
+        let mut eng = opus_pcm_engine();
+        let mut peer_tx = peer_pipeline();
+        assert!(peer_tx.set_audio_payload_type(RTP_PAYLOAD_TYPE_MLOW_RED));
+        let mut packet = peer_tx.protect_audio(&[0x00, 0x50, 0x11, 0x22, 0x33]);
+        let last = packet.len() - 1;
+        packet[last] ^= 0xff;
+        eng.handle_input(1, Input::RelayPacket(&packet));
+        let _ = drain(&mut eng);
+        assert_eq!(eng.active_audio_codec(), Some(AudioCodec::Opus));
+        assert_eq!(eng.media_stats().codec_switches, 0);
+        assert_eq!(eng.media_stats().rtp_payload_type_unexpected, 1);
+        assert_eq!(
+            eng.media_stats().last_unexpected_payload_type,
+            RTP_PAYLOAD_TYPE_MLOW_RED
+        );
     }
 
     #[test]
