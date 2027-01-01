@@ -108,6 +108,9 @@ pub struct MlowDecoder {
     /// once + every-100th `warn`, so a peer sending a stream this decoder cannot read is visible in
     /// a log rather than silently quiet.
     malformed: u32,
+    /// RED envelopes that could not be unwrapped. Also logged once + every-100th, because a
+    /// stream arriving with the wrong payload type fails on every packet.
+    red_failures: u32,
     /// Snapshot of the part of `state` an active decode advances, so a malformed body can be undone.
     ///
     /// Owned by the decoder and reused: see the `save` in `decode_active_frame` for why this is a
@@ -137,6 +140,7 @@ impl MlowDecoder {
             had_error: false,
             dropped_unsupported: 0,
             malformed: 0,
+            red_failures: 0,
             report: MlowFrameReport::default(),
             last_packet_samps: OPUS_FRAME_SAMPS,
         }
@@ -199,7 +203,13 @@ impl MlowDecoder {
                     None => self.decode_frame(&[]),
                 },
                 Err(e) => {
-                    log::warn!("mlow RED depacketization failed: {e:?}");
+                    self.red_failures += 1;
+                    if self.red_failures == 1 || self.red_failures.is_multiple_of(100) {
+                        log::warn!(
+                            "mlow RED depacketization failed #{}: {e:?}",
+                            self.red_failures
+                        );
+                    }
                     self.report.concealed = self.report.concealed.saturating_add(1);
                     vec![0.0; OPUS_FRAME_SAMPS]
                 }
@@ -526,7 +536,13 @@ impl MlowDecoder {
         if dec.err != 0 {
             // Sticky flag for `had_error`; does not alter `out` (the frame still plays).
             self.had_error = true;
-            log::warn!("mlow: range decoder raised its error flag after active-frame decode");
+            self.malformed += 1;
+            if self.malformed == 1 || self.malformed.is_multiple_of(100) {
+                log::warn!(
+                    "mlow: range decoder raised its error flag after active-frame decode #{}",
+                    self.malformed
+                );
+            }
         }
         log::trace!(
             "mlow: active frame decoded -> {} samples (config={config})",
@@ -1476,6 +1492,23 @@ mod tests {
             dec.decode(&real).iter().any(|&s| s != 0.0),
             "a real frame must still decode after an inactive frame and a drop"
         );
+    }
+
+    // Repeated RED unwrap failures are counted but only the first and every
+    // hundredth produce a warning, so a mismatched payload type cannot flood
+    // the log once per packet.
+    #[test]
+    fn malformed_red_repetitions_are_counted_and_log_limited() {
+        let mut dec = MlowDecoder::new();
+        dec.set_redundancy(1);
+        for _ in 0..150 {
+            let out = dec.decode(&[0x80, 0x00]);
+            assert_eq!(out.len(), OPUS_FRAME_SAMPS);
+            assert!(out.iter().all(|&s| s == 0.0));
+            assert_eq!(dec.report.concealed, 1);
+        }
+        assert_eq!(dec.red_failures, 150);
+        assert!(!dec.had_error());
     }
 
     // R7 (RED round-trip): a bare frame wrapped in a 1-redundant SplitRed envelope must decode to the
