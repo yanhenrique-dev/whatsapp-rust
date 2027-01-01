@@ -943,15 +943,37 @@ impl Client {
     }
 
     pub(super) fn start_services(self: &Arc<Self>) {
-        let warm_up_arc = self.clone();
+        // Hold only a Weak reference here: this detached warm-up may still be
+        // blocked in store I/O when the owner shuts the client down, and a
+        // strong Arc would pin the persistence manager past the shutdown
+        // budget (the store would not release in time). Cancelling on the
+        // client shutdown signal also stops the store work promptly.
+        let weak = self
+            .self_weak
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::downgrade(self));
+        let shutdown_signal = self.shutdown_signal();
         #[cfg(feature = "bench-harness")]
         let startup_task = self.bench_startup.begin();
         self.runtime
             .spawn(Box::pin(async move {
                 #[cfg(feature = "bench-harness")]
                 let _startup_task = startup_task;
-                if let Err(e) = warm_up_arc.warm_up_lid_pn_cache().await {
-                    warn!("Failed to warm up LID-PN cache: {e}");
+                let Some(client) = weak.upgrade() else {
+                    return;
+                };
+                let work = client.warm_up_lid_pn_cache();
+                let shutdown = wacore::runtime::wait_for_shutdown(&shutdown_signal);
+                futures::pin_mut!(work);
+                futures::pin_mut!(shutdown);
+                futures::select! {
+                    result = work.fuse() => {
+                        if let Err(e) = result {
+                            warn!("Failed to warm up LID-PN cache: {e}");
+                        }
+                    }
+                    _ = shutdown.fuse() => {}
                 }
             }))
             .detach();

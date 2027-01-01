@@ -439,10 +439,25 @@ impl Client {
     }
 
     fn spawn_cache_maintenance(self: &Arc<Self>) {
-        let client = Arc::clone(self);
+        let weak = self
+            .self_weak
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::downgrade(self));
+        let shutdown_signal = self.shutdown_signal();
         self.runtime
             .spawn(Box::pin(async move {
-                client.run_cache_maintenance().await;
+                let Some(client) = weak.upgrade() else {
+                    return;
+                };
+                let work = client.run_cache_maintenance();
+                let shutdown = wacore::runtime::wait_for_shutdown(&shutdown_signal);
+                futures::pin_mut!(work);
+                futures::pin_mut!(shutdown);
+                futures::select! {
+                    _ = work.fuse() => {}
+                    _ = shutdown.fuse() => {}
+                }
             }))
             .detach();
     }
@@ -458,10 +473,25 @@ impl Client {
     /// traffic. Failures are logged at `warn!` because a sweep that fails every
     /// time is how a bounded table quietly stops being bounded.
     fn spawn_retention_cleanup(self: &Arc<Self>, sent_msg_ttl: u64) {
-        let client = Arc::clone(self);
+        let weak = self
+            .self_weak
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::downgrade(self));
+        let shutdown_signal = self.shutdown_signal();
         self.runtime
             .spawn(Box::pin(async move {
-                client.run_retention_cleanup(sent_msg_ttl).await;
+                let Some(client) = weak.upgrade() else {
+                    return;
+                };
+                let work = client.run_retention_cleanup(sent_msg_ttl);
+                let shutdown = wacore::runtime::wait_for_shutdown(&shutdown_signal);
+                futures::pin_mut!(work);
+                futures::pin_mut!(shutdown);
+                futures::select! {
+                    _ = work.fuse() => {}
+                    _ = shutdown.fuse() => {}
+                }
             }))
             .detach();
     }
@@ -574,14 +604,31 @@ impl Client {
     /// one of those messages, and the buffered copy is what lets the hook
     /// re-commit it instead of the redelivery being acked as a duplicate.
     pub(crate) fn run_startup_maintenance(self: &Arc<Self>) {
-        let client = Arc::clone(self);
+        // See `start_services`: a detached startup pass must not keep the
+        // client and its device-store lease alive past shutdown.
+        let weak = self
+            .self_weak
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::downgrade(self));
+        let shutdown_signal = self.shutdown_signal();
         #[cfg(feature = "bench-harness")]
         let startup_task = self.bench_startup.begin();
         self.runtime
             .spawn(Box::pin(async move {
                 #[cfg(feature = "bench-harness")]
                 let _startup_task = startup_task;
-                client.run_startup_retention_cleanup().await;
+                let Some(client) = weak.upgrade() else {
+                    return;
+                };
+                let work = client.run_startup_retention_cleanup();
+                let shutdown = wacore::runtime::wait_for_shutdown(&shutdown_signal);
+                futures::pin_mut!(work);
+                futures::pin_mut!(shutdown);
+                futures::select! {
+                    _ = work.fuse() => {}
+                    _ = shutdown.fuse() => {}
+                }
             }))
             .detach();
     }
@@ -595,11 +642,26 @@ impl Client {
     /// tcTokens exactly once, at hour zero. The connect-time calls stay — they
     /// are the ones that cover a freshly started process.
     fn spawn_session_maintenance(self: &Arc<Self>) {
-        let client = Arc::clone(self);
+        let weak = self
+            .self_weak
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::downgrade(self));
+        let shutdown_signal = self.shutdown_signal();
         let generation = self.connection_generation.load(Ordering::SeqCst);
         self.runtime
             .spawn(Box::pin(async move {
-                client.run_session_maintenance(generation).await;
+                let Some(client) = weak.upgrade() else {
+                    return;
+                };
+                let work = client.run_session_maintenance(generation);
+                let shutdown = wacore::runtime::wait_for_shutdown(&shutdown_signal);
+                futures::pin_mut!(work);
+                futures::pin_mut!(shutdown);
+                futures::select! {
+                    _ = work.fuse() => {}
+                    _ = shutdown.fuse() => {}
+                }
             }))
             .detach();
     }

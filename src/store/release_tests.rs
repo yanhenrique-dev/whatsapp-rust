@@ -270,6 +270,36 @@ impl Runtime for SaverRuntime {
 }
 
 #[tokio::test]
+async fn startup_tasks_do_not_pin_store_release_after_shutdown() {
+    for method in ["get_all_lid_mappings", "delete_expired_sent_messages"] {
+        let (mut backend, dropped) = ProbeBackend::new();
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, entry) = async_channel::bounded(1);
+        backend.gate_method = method;
+        backend.gate = Some(parked);
+        backend.entered = Some(entered);
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(backend)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), entry.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{method} startup task did not start"))
+            .unwrap();
+        let weak = Arc::downgrade(&client);
+        let release = client.store_release();
+        client.signal_shutdown_sync();
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
+            .await
+            .unwrap_or_else(|_| panic!("{method} startup task pinned the store past shutdown"));
+        assert!(weak.upgrade().is_none(), "{method} kept the client alive");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "{method} kept the store alive"
+        );
+        let _ = unpark.try_send(());
+    }
+}
+
+#[tokio::test]
 async fn shutdown_does_not_release_a_detached_client_owner() {
     let (backend, dropped) = ProbeBackend::new();
     let client = crate::test_utils::create_test_client_with_backend(Arc::new(backend)).await;
